@@ -1,0 +1,83 @@
+name: Run the upstream SeqKit shell integration suite on both revisions
+on:
+  push:
+    branches: ['verify/tab2fx-shell-f55d49b']
+permissions:
+  contents: read
+jobs:
+  shell:
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [before, after]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: f55d49b27949242000c5ead2601625e276dc16a7
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@v4
+        with:
+          path: checks
+          repository: ryanlayer/ssshtest
+          ref: fd3155a7afb39e9bbb77117c2033b4e7a3114579
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: csv
+          repository: shenwei356/csvtk
+          ref: d837219d660af8f874100b385fcfc181e44c777b
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - name: Verify source, unchanged test script and pinned dependencies
+        env:
+          VERSION: ${{ matrix.revision }}
+        run: |
+          test "$(git -C checks rev-parse HEAD)" = fd3155a7afb39e9bbb77117c2033b4e7a3114579
+          test "$(git -C csv rev-parse HEAD)" = d837219d660af8f874100b385fcfc181e44c777b
+          cd source
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = f55d49b27949242000c5ead2601625e276dc16a7
+          test "$(git rev-parse HEAD^)" = be721f08f04a8122ea4fd56cce7a2ac7027bd3aa
+          git diff --exit-code HEAD^ HEAD -- tests go.mod go.sum
+          if [ "$VERSION" = before ]; then git checkout --detach HEAD^; fi
+          echo "INPUT $VERSION $(git rev-parse HEAD)"
+          git diff --exit-code HEAD
+          cp ../checks/ssshtest .
+          go version
+          mkdir -p ../bin
+          (cd ../csv && go build -mod=readonly -o ../bin/csvtk ./csvtk)
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+          ../bin/csvtk version
+          go build -mod=readonly -o seqkit/seqkit ./seqkit
+          ./seqkit/seqkit version
+          git diff --exit-code HEAD -- go.mod go.sum seqkit/cmd tests/test.sh
+      - name: Run tests/test.sh unchanged from the repository root
+        working-directory: source
+        env:
+          VERSION: ${{ matrix.revision }}
+          TMPDIR: ${{ github.workspace }}/shell-work
+        run: |
+          set -o pipefail
+          mkdir -p "$TMPDIR"
+          test "$(command -v csvtk)" = "$GITHUB_WORKSPACE/bin/csvtk"
+          test -f ssshtest
+          bash ./tests/test.sh 2>&1 | tee ../shell.log
+          git diff --exit-code HEAD -- go.mod go.sum seqkit/cmd tests/test.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,re
+          log=re.sub(r'\x1b\[[0-9;]*m','',Path('../shell.log').read_text(errors='replace'))
+          totals={name:int(n) for n,name in re.findall(r'(?m)^\s*(\d+)\s+(Tests|Successes|Failures)\s*$',log)}
+          print('RESULT',os.environ['VERSION'],totals)
+          assert totals['Tests']==totals['Successes']>=70 and totals['Failures']==0
+          for name in ['fx2tab_tab2fx','fq2fa','faidx_region']:
+              assert name in log,name
+          print('CONTROL tab2fx round-trip, two-column conversion, and last case present')
+          PY
