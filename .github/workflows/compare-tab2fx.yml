@@ -1,0 +1,145 @@
+name: Compare CLI output, elapsed times and Go allocations for tab2fx
+on:
+  push:
+    branches: ['verify/tab2fx-direct-f55d49b']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f55d49b27949242000c5ead2601625e276dc16a7
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = f55d49b27949242000c5ead2601625e276dc16a7
+          test "$(git rev-parse HEAD^)" = be721f08f04a8122ea4fd56cce7a2ac7027bd3aa
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git fetch --depth=1 --no-tags origin b1f028ef3a31079f79ced4b4e4c652d7cfd4f140
+          git grep -n -E 'func .*([Ww]rap|[Ll]ine[Ww]idth)' HEAD -- 'seqkit/cmd/*.go' | head -35 || true
+          git show HEAD:seqkit/main.go > origmain.txt
+          for tag in before parse direct; do
+            case "$tag" in
+              before) rev=HEAD^ ;;
+              parse) rev=b1f028ef3a31079f79ced4b4e4c652d7cfd4f140 ;;
+              direct) rev=HEAD ;;
+            esac
+            git show "$rev":seqkit/cmd/tab2fx.go > seqkit/cmd/tab2fx.go
+            git rev-parse "$rev"
+            cp origmain.txt seqkit/main.go
+            go build -mod=readonly -o "$tag" ./seqkit
+            go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path('seqkit/main.go')
+          s=p.read_text().replace('"io"','"io"\n\t"fmt"').replace('cmd.Execute()',r'''var a,b runtime.MemStats
+              runtime.ReadMemStats(&a)
+              cmd.Execute()
+              runtime.ReadMemStats(&b)
+              fmt.Fprintln(os.Stderr,b.TotalAlloc-a.TotalAlloc,b.Mallocs-a.Mallocs)''')
+          assert 'b.TotalAlloc' in s
+          p.write_text(s)
+          PY
+            go build -mod=readonly -o "$tag-mem" ./seqkit
+          done
+          cp origmain.txt seqkit/main.go
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+      - name: Time all CLI calls and measure allocations separately
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import filecmp, gzip, os, subprocess, random, time, statistics, sys
+          import itertools
+          versions=('./before','./parse','./direct')
+          rng=random.Random(608)
+          def invoke(exe,data,args=()):
+              return subprocess.run([exe,'tab2fx',*args],input=data,capture_output=True,timeout=20)
+          cases=[]
+          for width in [[],['-w','0'],['-w','1'],['-w','5'],['-w','60']]:
+              for raw in [b'',b'\r\n#head\r\n//note\r\n',b'bad',b'id\t',b'\t\t',b'space name\tDATA\t1234\tignored\tother',b'a\t123\t12',b'alpha\txy\t12\nbeta\txy\t',b'ab\tzx\t99\ncd\tgh\nempty\t\t',b'cafe\xc3\xa9\t\x80\x00\t12\r\r\n',b't\t12\t34\t'+b'x'*130000+b'\na\t23\t45',b'a\t'+b'X'*65536+b'\t'+b'!'*65536]:
+                  cases.append((raw,width))
+          for limit in [12,128,65536]:
+              for n in [limit-1,limit,limit+1]:
+                  cases.append((b'h\t'+b'x'*(n-2)+b'\n',['-b',str(limit)]))
+          for i in range(18):
+              data=bytearray()
+              for j in range(300):
+                  n=rng.randrange(0,150)
+                  x=bytes(rng.choices(b'abcdefghij .-0123456789',k=n))
+                  row=[b'id_'+str(j).encode(),x]
+                  if i%2:row.append(b'!'*n)
+                  if i%3==0:
+                      if len(row)==2:row.append(b'')
+                      row.extend([b'junk',b'ignored'])
+                  data.extend(b'\t'.join(row)+rng.choice([b'\r\n',b'\n']))
+              cases.append((bytes(data),['-w',str(i)]))
+          cases += [(b'@skip\tfoo\n!ignore\nid\tbar\n',['-p','@,!']),(b'a\tb\n',['-p','']),('é comment\nx\t3'.encode(),['-p','é'])]
+          fail=0
+          for i,(raw,args) in enumerate(cases):
+              a,b,c=(invoke(v,raw,args) for v in versions)
+              assert (a.returncode,a.stdout,a.stderr)==(c.returncode,c.stdout,c.stderr),(i,args,a.stderr[:160],c.stderr[:160])
+              assert (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr),(i,args,a.stderr[:160],b.stderr[:160])
+              fail+=bool(a.returncode)
+          print('CONTROL',len(cases),'matching CLI cases including',fail,'matching errors')
+          print('ENV',sys.version)
+          for label,src in [('hairpin','tests/hairpin.fa'),('reads','tests/Illimina1.8.fq.gz'),('long','tests/nanopore.fq.gz')]:
+              text=subprocess.check_output(['./before','fx2tab',src])
+              n=text.count(b'\n')
+              print('INPUT',label,src,len(text),n)
+              assert n>0
+              for kind in ['original','repeat','gzip','wrap','wide']:
+                  times={v:[] for v in versions}
+                  copies=1 if kind!='repeat' else max(2,(32*1024*1024)//len(text))
+                  inp=Path('rows.tsv.gz' if kind=='gzip' else 'rows.tsv')
+                  inp.write_bytes(gzip.compress(text) if kind=='gzip' else text*copies)
+                  flags={'wrap':['-w','20'],'wide':['-w','0']}.get(kind,[])
+                  args=['tab2fx','-j','1',*flags]
+                  if kind=='gzip':
+                      for exe in versions:
+                          out=Path(exe+'.out.gz')
+                          subprocess.run([exe,*args,'-o',str(out),str(inp)],check=True)
+                      assert len({gzip.decompress(Path(exe+'.out.gz').read_bytes()) for exe in versions})==1
+                  orders=list(itertools.permutations(versions))
+                  for i,order in enumerate([versions,versions[::-1]]+orders*2):
+                      for exe in order:
+                          out=Path(exe+'.out')
+                          cmd=[exe,*args,'-o',str(out),str(inp)]
+                          start=time.perf_counter_ns()
+                          subprocess.run(cmd,check=True)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                          if i>=2:times[exe].append(elapsed)
+                      for other in versions[1:]:
+                          assert filecmp.cmp('before.out',other+'.out',shallow=False)
+                  a,b,c=[statistics.median(v)for v in times.values()]
+                  print('RESULT',label,kind,copies,n*copies,round(a,3),round(b,3),round(c,3),round(a/c,3),sum(x>y for x,y in zip(times['./before'],times['./direct'])))
+                  print('SAMPLES',label,kind,times)
+                  if kind in ['original','wrap','repeat']:
+                      allocs=[]
+                      for exe in versions:
+                          vals=[]
+                          for rep in range(3):
+                              p=subprocess.run([exe+'-mem',*args,'-o',exe+'.profile.out',str(inp)],check=True,capture_output=True,text=True)
+                              assert filecmp.cmp('before.out',exe+'.profile.out',shallow=False)
+                              vals.append([int(v) for v in p.stderr.strip().splitlines()[-1].split()])
+                          allocs.append(tuple(map(statistics.median,zip(*vals))))
+                      print('ALLOC',label,kind,'bytes and mallocs',allocs)
+          PY
+      - name: Run Go tests
+        if: success() || failure()
+        run: |
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+          go test -mod=readonly -count=1 -timeout 12m ./...
