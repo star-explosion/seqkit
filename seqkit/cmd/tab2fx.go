@@ -22,11 +22,10 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"runtime"
-	"strings"
 
-	"github.com/shenwei356/util/byteutil"
 	"github.com/shenwei356/xopen"
 	"github.com/spf13/cobra"
 )
@@ -70,8 +69,17 @@ lengths must match. Empty input files are skipped.
 		checkError(err)
 		defer closeOutput(outfh)
 
-		var line, p string
-		var items []string
+		// Write each line from the scanner buffer without copying the entire field.
+		writeWrapped := func(field []byte, width int) {
+			for width > 0 && len(field) > width {
+				outfh.Write(field[:width])
+				outfh.WriteByte('\n')
+				field = field[width:]
+			}
+			outfh.Write(field)
+			outfh.WriteByte('\n')
+		}
+
 		var isCommentLine, isFastq bool
 		var scanner *bufio.Scanner
 		var fh *xopen.Reader
@@ -88,15 +96,15 @@ lengths must match. Empty input files are skipped.
 
 			isFastq = false
 			for scanner.Scan() {
-				line = strings.TrimRight(scanner.Text(), "\r\n")
+				line := bytes.TrimRight(scanner.Bytes(), "\r\n")
 
-				if line == "" {
+				if len(line) == 0 {
 					continue
 				}
 				// check comment line
 				isCommentLine = false
-				for _, p = range commentPrefixes {
-					if strings.HasPrefix(line, p) {
+				for _, p := range commentPrefixes {
+					if bytes.HasPrefix(line, []byte(p)) {
 						isCommentLine = true
 						break
 					}
@@ -105,37 +113,31 @@ lengths must match. Empty input files are skipped.
 					continue
 				}
 
-				// Only the first three columns are used; leave extra annotations unsplit.
-				items = strings.SplitN(line, "\t", 4)
-				if len(items) < 2 {
+				// Consume the fields before the next Scan reuses the line buffer.
+				name, fields, ok := bytes.Cut(line, _tab)
+				if !ok {
 					checkError(fmt.Errorf("at least two columns needed: %s", line))
 				}
+				seq, rest, hasQual := bytes.Cut(fields, _tab)
+				qual, _, _ := bytes.Cut(rest, _tab)
 
-				if len(items) >= 3 && (len(items[2]) > 0 || isFastq) { // fastq
-					if len(items[1]) != len(items[2]) {
+				if hasQual && (len(qual) > 0 || isFastq) {
+					if len(seq) != len(qual) {
 						checkError(fmt.Errorf("sequence and quality lengths differ in %s", file))
 					}
 					isFastq = true
-					outfh.WriteString(fmt.Sprintf("@%s\n", items[0]))
-					if fastqWidth > 0 {
-						outfh.Write(byteutil.WrapByteSlice([]byte(items[1]), fastqWidth))
-					} else {
-						outfh.WriteString(items[1])
-					}
-					outfh.WriteString("\n+\n")
-					if fastqWidth > 0 {
-						outfh.Write(byteutil.WrapByteSlice([]byte(items[2]), fastqWidth))
-					} else {
-						outfh.WriteString(items[2])
-					}
-
-					outfh.WriteString("\n")
+					outfh.WriteByte('@')
+					outfh.Write(name)
+					outfh.WriteByte('\n')
+					writeWrapped(seq, fastqWidth)
+					outfh.WriteString("+\n")
+					writeWrapped(qual, fastqWidth)
 				} else {
-					outfh.WriteString(fmt.Sprintf(">%s\n", items[0]))
-					outfh.Write(byteutil.WrapByteSlice([]byte(items[1]), lineWidth))
-					outfh.WriteString("\n")
+					outfh.WriteByte('>')
+					outfh.Write(name)
+					outfh.WriteByte('\n')
+					writeWrapped(seq, lineWidth)
 				}
-
 			}
 			checkError(scanner.Err())
 			checkError(fh.Close())
