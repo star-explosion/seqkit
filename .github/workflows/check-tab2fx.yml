@@ -1,0 +1,107 @@
+name: Compare tab2fx output and CLI performance
+on:
+  push:
+    branches: ['verify/tab2fx-b1f028e']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b1f028ef3a31079f79ced4b4e4c652d7cfd4f140
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = b1f028ef3a31079f79ced4b4e4c652d7cfd4f140
+          test "$(git rev-parse HEAD^)" = be721f08f04a8122ea4fd56cce7a2ac7027bd3aa
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git show HEAD^:seqkit/cmd/tab2fx.go > seqkit/cmd/tab2fx.go
+          go build -mod=readonly -o before ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+          git show HEAD:seqkit/cmd/tab2fx.go > seqkit/cmd/tab2fx.go
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+          go build -mod=readonly -o after ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx' -v
+      - name: Compare CLI outputs and elapsed time
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import filecmp, gzip, os, subprocess, random, time, statistics, sys
+          versions=('./before','./after')
+          rng=random.Random(608)
+          def invoke(exe,data,args=()):
+              return subprocess.run([exe,'tab2fx',*args],input=data,capture_output=True,timeout=20)
+          cases=[]
+          for width in [[],['-w','0'],['-w','1'],['-w','5'],['-w','60']]:
+              for raw in [b'',b'\r\n#head\r\n//note\r\n',b'bad',b'id\t',b'\t\t',b'space name\tDATA\t1234\tignored\tother',b'a\t123\t12',b'alpha\txy\t12\nbeta\txy\t',b'ab\tzx\t99\ncd\tgh\nempty\t\t',b'cafe\xc3\xa9\t\x80\x00\t12\r\r\n',b't\t12\t34\t'+b'x'*130000+b'\na\t23\t45',b'a\t'+b'X'*65536+b'\t'+b'!'*65536]:
+                  cases.append((raw,width))
+          for limit in [12,128,65536]:
+              for n in [limit-1,limit,limit+1]:
+                  cases.append((b'h\t'+b'x'*(n-2)+b'\n',['-b',str(limit)]))
+          for i in range(18):
+              data=bytearray()
+              for j in range(300):
+                  n=rng.randrange(0,150)
+                  x=bytes(rng.choices(b'abcdefghij .-0123456789',k=n))
+                  row=[b'id_'+str(j).encode(),x]
+                  if i%2:row.append(b'!'*n)
+                  if i%3==0:
+                      if len(row)==2:row.append(b'')
+                      row.extend([b'junk',b'ignored'])
+                  data.extend(b'\t'.join(row)+rng.choice([b'\r\n',b'\n']))
+              cases.append((bytes(data),['-w',str(i)]))
+          cases += [(b'@skip\tfoo\n!ignore\nid\tbar\n',['-p','@,!']),(b'a\tb\n',['-p','']),('é comment\nx\t3'.encode(),['-p','é'])]
+          fail=0
+          for i,(raw,args) in enumerate(cases):
+              a,b=(invoke(v,raw,args) for v in versions)
+              assert (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr),(i,args,a.stderr[:160],b.stderr[:160])
+              fail+=bool(a.returncode)
+          print('CONTROL',len(cases),'matching CLI cases including',fail,'matching errors')
+          print('ENV',sys.version)
+          for label,src in [('hairpin','tests/hairpin.fa'),('reads','tests/Illimina1.8.fq.gz'),('long','tests/nanopore.fq.gz')]:
+              text=subprocess.check_output(['./before','fx2tab',src])
+              assert text and text.endswith(b'\n')
+              n=text.count(b'\n')
+              assert n>0
+              print('INPUT',label,src,len(text),n)
+              for kind in ['original','repeat','gzip']:
+                  times={'./before':[],'./after':[]}
+                  copies=1 if kind!='repeat' else max(2,(32*1024*1024)//len(text))
+                  inp=Path('rows.tsv.gz' if kind=='gzip' else 'rows.tsv')
+                  inp.write_bytes(gzip.compress(text) if kind=='gzip' else text*copies)
+                  if kind=='gzip':
+                      for exe in versions:
+                          out=Path(exe+'.out.gz')
+                          subprocess.run([exe,'tab2fx','-j','1','-o',str(out),str(inp)],check=True)
+                      assert gzip.decompress(Path('before.out.gz').read_bytes())==gzip.decompress(Path('after.out.gz').read_bytes())
+                  for i in range(14):
+                      for exe in (versions if i%2==0 else versions[::-1]):
+                          out=Path(exe+'.out')
+                          start=time.perf_counter_ns()
+                          subprocess.run([exe,'tab2fx','-j','1','-o',str(out),str(inp)],check=True,timeout=30)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                          if i>=2:times[exe].append(elapsed)
+                      assert filecmp.cmp('before.out','after.out',shallow=False)
+                  a,b=[statistics.median(v)for v in times.values()]
+                  print('RESULT',label,kind,copies,n*copies,round(a,3),round(b,3),round(a/b,3),sum(x>y for x,y in zip(*times.values())))
+                  print('SAMPLES',label,kind,times)
+          PY
+      - name: Run Go tests
+        if: success() || failure()
+        run: |
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+          go test -mod=readonly -count=1 -timeout 12m ./...
