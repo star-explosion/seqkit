@@ -67,3 +67,17 @@ func TestTab2fxEmptyInputs(t *testing.T) {
 		}
 	}
 }
+
+// TestTab2fxFieldBoundaries distinguishes a missing quality column from an empty one.
+func TestTab2fxFieldBoundaries(t *testing.T) {
+	input := "# ignored\r\n// also ignored\r\n\r\n" +
+		"first\tAC\t!!\textra\r\n" +
+		"two fields\tGT\r\n" +
+		"empty\t\t\tignored\r\n" +
+		"last\tAG\t12\t" + strings.Repeat("x", 70000)
+	want := "@first\nAC\n+\n!!\n>two fields\nGT\n@empty\n\n+\n\n@last\nAG\n+\n12\n"
+	out, stderr, err := runCLI(t, input, "tab2fx")
+	if err != nil || out != want {
+		t.Fatalf("got %q, want %q: %v %s", out, want, err, stderr)
+	}
+}
