@@ -1,0 +1,125 @@
+name: Compare tab2fx on a complete hg38 chromosome with extra columns
+on:
+  push:
+    branches: ['verify/chr22-tab2fx-5b313fa']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the two source revisions and compile
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          go version
+          grep -m1 'model name' /proc/cpuinfo
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx' -v
+          go test -mod=readonly ./...
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+      - name: Verify and measure file and pipeline conversions
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import os,subprocess as sp,time,statistics as stats
+          source=Path("hg38.chr22.fasta")
+          with source.open("rb")as f:
+              name=f.readline().rstrip(b"\r\n")
+              seq=b"".join(l.rstrip(b"\r\n")for l in f)
+          assert name.startswith(b">") and len(seq)==50818468 and b">"not in seq
+          tsv=Path("input.tsv")
+          producer=["fx2tab","-l","-g",str(source)]
+          with tsv.open("wb")as f:
+              sp.run(["./before",*producer],stdout=f,check=True)
+          with open("after.tsv","wb")as f:
+              sp.run(["./direct",*producer],stdout=f,check=True)
+          sp.run(["cmp","input.tsv","after.tsv"],check=True)
+          raw=tsv.read_bytes()
+          assert raw.count(b"\n")==1 and raw.endswith(b"\n")
+          fields=raw[:-1].split(b"\t")
+          assert len(fields)==5 and fields[:3]==[name[1:],seq,b""] and int(fields[3])==len(seq)
+          print("SOURCE",name,len(seq),"TSV",len(raw), "field lengths",list(map(len,fields)))
+          def output(path,width):
+              with open(path,"wb")as f:
+                  f.write(name+b"\n")
+                  for i in range(0,len(seq),width or len(seq)):
+                      f.write(seq[i:i+(width or len(seq))]+b"\n")
+          output("wrapped.fa",60)
+          output("unwrapped.fa",0)
+          for label,end in [("lf",b"\n"),("crlf",b"\r\n"),("eof",b"")]:
+              Path(label+".tsv").write_bytes(raw[:-1]+end)
+          del fields,seq,raw
+          bins=["before","direct"]
+          def cli(binary,args,src):
+              with open("actual.fa","wb")as f:
+                  return sp.run(["./"+binary,"tab2fx",*args,src],stdout=f,stderr=sp.PIPE,timeout=50)
+          def compare(path="wrapped.fa"):
+              sp.run(["cmp",path,"actual.fa"],check=True)
+          for label in ["lf","crlf","eof"]:
+              path=label+".tsv"
+              size=Path(path).stat().st_size
+              for cap in (size-1,size,size+1):
+                  result=[]
+                  for binary in bins:
+                      proc=cli(binary,["-b",str(cap)],path)
+                      result.append((proc.returncode,proc.stderr,Path("actual.fa").stat().st_size))
+                      if proc.returncode==0:compare()
+                      else:assert b"token too long" in proc.stderr and result[-1][2]==0,proc.stderr[-180:]
+                  assert result[0]==result[1]
+                  assert (result[0][0]==0)==(cap>=size+(label=="eof"))
+                  print("LIMIT",label,cap-size,"exit",result[0][0],"bytes",result[0][2])
+          for data in (b"fast\tAC\t!!\nnext\tGT\n",b"fast\tAC\t!!\nnext\tGT\t\n",b"bad\n",b"fast\tAC\t!!\nnext\t\t\textra\n"):
+              Path("tail.tsv").write_bytes(data)
+              checks=[]
+              for b in bins:
+                  proc=cli(b,["input.tsv"],"tail.tsv")
+                  checks.append((proc.returncode,proc.stderr))
+                  if b=="before":os.replace("actual.fa","previous.fa")
+                  else:compare("previous.fa")
+              assert checks[0]==checks[1]
+              print("TAIL",len(data),checks[0][0],Path("actual.fa").stat().st_size)
+          for mode,opts in [("tsv",[]),("nowrap",["-w","0"]),("pipeline",[])]:
+              records={v:[]for v in bins}
+              for i in range(-2,8):
+                  for binary in (bins if i%2==0 else bins[::-1]):
+                      cmd=["/usr/bin/time","-f","%M","-o","peak.txt","./"+binary,"tab2fx",*opts]
+                      with open("actual.fa","wb")as out,open("producer.log","wb")as err:
+                          if mode=="pipeline":
+                              t0=time.perf_counter_ns()
+                              p=sp.Popen(["./"+binary,*producer],stdout=sp.PIPE,stderr=err)
+                              proc=sp.run(cmd,stdin=p.stdout,stdout=out,stderr=sp.PIPE,timeout=75)
+                              p.stdout.close()
+                              rc=p.wait(timeout=60)
+                          else:
+                              rc=0
+                              t0=time.perf_counter_ns()
+                              proc=sp.run(cmd+["input.tsv"],stdout=out,stderr=sp.PIPE,timeout=60)
+                          ms=(time.perf_counter_ns()-t0)/1e6
+                      assert proc.returncode==rc==0 and not proc.stderr and Path("producer.log").stat().st_size==0,(rc,proc.returncode,proc.stderr[:110])
+                      compare("unwrapped.fa"if opts else"wrapped.fa")
+                      if i>=0:records[binary].append((ms,int(Path("peak.txt").read_text())/1024))
+              for b,x in records.items():
+                  print("RAW",mode,b,[(round(t,2),round(r,3))for t,r in x])
+              print("RESULT",mode,"median ms and tab2fx peak MiB",[[round(stats.median(col),3)for col in zip(*vals)]for vals in records.values()],"wins",[sum(a[k]>b[k]for a,b in zip(*records.values()))for k in (0,1)])
+          print("COMPARED 60 outputs including 12 warmups")
+          PY
