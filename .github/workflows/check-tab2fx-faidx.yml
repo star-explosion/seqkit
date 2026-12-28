@@ -1,0 +1,116 @@
+name: Read tab2fx output using unmodified SeqKit faidx text and compact indexes
+on:
+  push:
+    branches: ['verify/tab2fx-faidx-619e302']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 619e3026b574450ffb2df8018daf095f18db23ee
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build upstream and candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 619e3026b574450ffb2df8018daf095f18db23ee
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o after ./seqkit
+          go version
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+          git diff --exit-code HEAD -- go.mod go.sum seqkit
+      - name: Check outputs and indexed bases and qualities, including duplicate read names
+        run: |
+          python3 -u - <<'PY'
+          import gzip, itertools, random, subprocess, struct, zlib
+          from pathlib import Path
+          rng=random.Random(297)
+          def run(*args):
+              p=subprocess.run(args,capture_output=True,timeout=30)
+              if p.returncode:
+                  raise RuntimeError((args,p.stderr[-800:]))
+              return p.stdout
+          def wrap(s,n):
+              return b'\n'.join(s[i:i+n] for i in range(0,len(s),n)) if n else s
+          def block_check(data):
+              i=0
+              decoded=[]
+              while i<len(data):
+                  assert data[i:i+4]==b'\x1f\x8b\x08\x04' and data[i+12:i+16]==b'BC\x02\x00'
+                  size=struct.unpack_from('<H',data,i+16)[0]+1
+                  assert i+size<=len(data)
+                  decoded.append(zlib.decompress(data[i:i+size],wbits=31))
+                  i+=size
+              assert len(decoded)>4,len(decoded)
+              return b''.join(decoded)
+          def verify(out,expected,fastq):
+              lines=out.splitlines()
+              step=4 if fastq else 2
+              assert len(lines)==step*len(expected),(len(lines),len(expected),out[:60])
+              for i,(name,s,q) in enumerate(expected):
+                  k=i*step
+                  key=lines[k][1:].split(b':')[0].split()[0]
+                  assert key==name and lines[k+1]==s,(i,name,len(s),lines[k],len(lines[k+1]))
+                  if fastq:
+                      assert lines[k+2]==b'+' and lines[k+3]==q,(i,name,len(q))
+          records=[]
+          for i,n in enumerate([59,60,61,4095,4096,4097,65535,65536,65537,262157,137,235]):
+              records.append((('r%02d'%i).encode(),rng.randbytes(n).translate(bytes(b'ACGTN'[i%5] for i in range(256))),bytes(rng.choices(b'!$%1?FIJ97AB',k=n))))
+          counts=[0,0,0,0]
+          for fastq in (False,True):
+              rows=records[:]
+              if fastq:
+                  rows+=[(b'mates',b'TGGA',b'!!!I'),(b'mates',b'ACCGA',b'AA?B!')]
+              for n,part in enumerate((rows[:7],rows[7:])):
+                  raw=b'\r\n'.join(name+b'\t'+s+b'\t'+(q if fastq else b'')+b'\textra\tfield' for name,s,q in part)
+                  if n==0:Path('part1.tsv.gz').write_bytes(gzip.compress(raw,mtime=0))
+                  else:Path('part2.tsv').write_bytes(raw)
+              for width,bgzf in itertools.product([None,0,60,71],[False,True]):
+                  w=(0 if fastq else 60) if width is None else width
+                  flags=[] if width is None else ['-w',str(width)]
+                  want=b''.join((b'@' if fastq else b'>')+name+b'\n'+wrap(s,w)+b'\n'+(b'+\n'+wrap(q,w)+b'\n' if fastq else b'') for name,s,q in rows)
+                  for exe in ('before','after'):
+                      dest=f'{exe}_{width}.'+('fq' if fastq else 'fa')+('.gz' if bgzf else '')
+                      run('./'+exe,'tab2fx','-j','4',*flags,'-o',dest,'part1.tsv.gz','part2.tsv')
+                      data=Path(dest).read_bytes()
+                      assert (block_check(data) if bgzf else data)==want,dest
+                      counts[0]+=1
+                      for compact in ([False,True] if fastq else [False]):
+                          idx=['./before','faidx','-w','0','--compact' if compact else '--fai',dest]
+                          assert not run(*idx)
+                          assert Path(dest+('.fai.bin' if compact else '.fai')).stat().st_size>0
+                          if bgzf and not compact:assert Path(dest+'.gzi').stat().st_size>8
+                          queries=[]
+                          expected=[]
+                          for i in [9,4,5,0,1,2,6,7,8,10,11,3,9]:
+                              name,s,q=records[i]
+                              for start,end in [(1,len(s)),(min(59,len(s)),min(63,len(s))),(len(s)-3,len(s))]:
+                                  queries.append(f'{name.decode()}:{start}-{end}')
+                                  expected.append((name,s[start-1:end],q[start-1:end]))
+                          for offset in [65536,131072,196608]:
+                              queries.append(f'r09:{offset-2047}-{offset+2048}')
+                              expected.append((b'r09',records[9][1][offset-2048:offset+2048],records[9][2][offset-2048:offset+2048]))
+                          if fastq:
+                              queries.extend(['mates','mates'])
+                              expected.extend((rows[-2:] if compact else rows[-2:-1])*2)
+                          out=run(*idx,*queries)
+                          verify(out,expected,fastq)
+                          counts[1]+=1
+                          counts[2]+=len(queries)
+                          counts[3]+=len(expected)
+                  print('MATCH', fastq,width,bgzf,counts)
+          print('RESULT files indexes queries returned', counts)
+          assert counts==[32,48,2080,2112]
+          PY
