@@ -1,0 +1,115 @@
+name: Compare tab2fx allocations and single-file performance
+on:
+  push:
+    branches: ['verify/tab2fx-allocations-619e302']
+permissions:
+  contents: read
+jobs:
+  allocations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 619e3026b574450ffb2df8018daf095f18db23ee
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 619e3026b574450ffb2df8018daf095f18db23ee
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+          python3 - <<'PY'
+          from pathlib import Path
+          probe="""var start, end runtime.MemStats
+              runtime.ReadMemStats(&start)
+              cmd.Execute()
+              runtime.ReadMemStats(&end)
+              println("MEMSTAT", end.TotalAlloc-start.TotalAlloc, end.Mallocs-start.Mallocs, end.NumGC-start.NumGC)"""
+          for base in (Path('../parent'),Path('.')):
+              path=base/'seqkit/main.go'
+              s=path.read_text()
+              assert s.count('cmd.Execute()')==1
+              path.write_text(s.replace('cmd.Execute()',probe))
+          PY
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before-mem" ./seqkit)
+          go build -mod=readonly -o direct-mem ./seqkit
+          git diff --stat
+          git diff --exit-code HEAD -- seqkit/cmd
+      - name: Check allocation totals through close separately from uninstrumented timing
+        run: |
+          unset SEQKIT_THREADS
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import statistics as st, subprocess as sp, time
+          versions=['./before','./direct']
+          path=Path('table.tsv')
+          out=Path('rebuilt.txt')
+          verified=0
+          def reference(data,width):
+              result=bytearray()
+              for row in data.splitlines():
+                  name,seq,qual=row.split(b'\t')[:3]
+                  assert name and seq and (not qual or len(seq)==len(qual))
+                  result.extend((b'@'if qual else b'>')+name+b'\n')
+                  step=width if width is not None else (0 if qual else 60)
+                  for idx,value in enumerate((seq,qual) if qual else (seq,)):
+                      if idx:result.extend(b'+\n')
+                      if step:
+                          result.extend(b'\n'.join(value[i:i+step]for i in range(0,len(value),step)))
+                      else:result.extend(value)
+                      result.extend(b'\n')
+              return bytes(result)
+          def run(name,ref,width,mem):
+              global verified
+              out.unlink(missing_ok=True)
+              flags=[] if width is None else ['-w',str(width)]
+              cmd=[name+('-mem'if mem else ''),'tab2fx',*flags,'-o',str(out),str(path)]
+              start=time.perf_counter_ns()
+              p=sp.run(cmd,stderr=sp.PIPE,check=True)
+              ms=(time.perf_counter_ns()-start)/1e6
+              assert out.read_bytes()==ref,(cmd,len(ref),out.stat().st_size)
+              verified+=1
+              if not mem:return ms
+              row,=[l for l in p.stderr.splitlines() if l.startswith(b'MEMSTAT ')]
+              return tuple(map(int,row.split()[1:]))
+          for name,src in [('hairpin','tests/hairpin.fa'),('reads','tests/Illimina1.8.fq.gz'),('long','tests/nanopore.fq.gz')]:
+              orig=sp.check_output(['./before','fx2tab',src])
+              annotated=sp.check_output(['./before','fx2tab','-l','-g','-G','-C','N','-B','AT','-a',src])
+              assert all(len(line.split(b'\t'))>=9 for line in annotated.splitlines())
+              assert len(annotated.splitlines())==len(orig.splitlines())
+              assert reference(orig,None)==reference(annotated,None)
+              print('INPUT',name,len(orig),len(annotated),len(orig.splitlines()))
+              for label,data in [('plain',orig),('extras',annotated)]:
+                  path.write_bytes(data)
+                  for width in ([None,0,1,10,60] if label=='extras' and name=='long' else [None]):
+                      ref=reference(data,width)
+                      heap={v:[] for v in versions}
+                      clock={v:[] for v in versions}
+                      for i in range(6):
+                          for exe in (versions if i%2==0 else versions[::-1]):
+                              heap[exe].append(run(exe,ref,width,True))
+                      for i in range(14):
+                          for exe in (versions if i%2==0 else versions[::-1]):
+                              elapsed=run(exe,ref,width,False)
+                              if i>=2:clock[exe].append(elapsed)
+                      a,b=[st.median(x)for x in clock.values()]
+                      mem=[list(map(st.median,zip(*heap[v])))for v in versions]
+                      print('STAT',name,label,width,mem,round(a,4),round(b,4),round(100*(1-b/a),2),sum(x>y for x,y in zip(*clock.values())))
+          print('MATCH',verified,'fresh processes matched independent FASTA/FASTQ bytes. STAT bytes allocated, allocation count, collections, ms, percent reduction, wins.')
+          assert verified==400
+          PY
