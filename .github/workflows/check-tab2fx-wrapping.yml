@@ -1,0 +1,88 @@
+name: Measure tab2fx on individual long records and the 5k FASTQ fixture
+on:
+  push:
+    branches: ['verify/tab2fx-wrapping-619e302']
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 619e3026b574450ffb2df8018daf095f18db23ee
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 619e3026b574450ffb2df8018daf095f18db23ee
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Compare complete plain file conversions and process peak RSS
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import statistics, subprocess, time
+          def wrap(s,w):
+              if not w or len(s)<=w:return s+b'\n'
+              if w==1:
+                  out=bytearray(b'\n'*(2*len(s)))
+                  out[::2]=s
+                  return bytes(out)
+              return b'\n'.join(s[i:i+w] for i in range(0,len(s),w))+b'\n'
+          def measure(label,data,expected,width):
+              Path('input.tsv').write_bytes(data)
+              args=[] if width is None else ['-w',str(width)]
+              records={'before':[],'direct':[]}
+              print('INPUT',label,width,len(data),len(expected))
+              for trial in range(10):
+                  for binary in (list(records) if trial%2==0 else list(records)[::-1]):
+                      cmd=['/usr/bin/time','-f','%M','-o','peak.txt','./'+binary,'tab2fx',*args,'input.tsv']
+                      with open('output.txt','wb')as f:
+                          start=time.perf_counter_ns()
+                          proc=subprocess.run(cmd,stdout=f,stderr=subprocess.PIPE,timeout=60)
+                          ms=(time.perf_counter_ns()-start)/1e6
+                      assert proc.returncode==0,(binary,proc.stderr[-500:])
+                      assert Path('output.txt').read_bytes()==expected,(label,width,binary,trial)
+                      if trial>=2: records[binary].append((ms,int(Path('peak.txt').read_text())/1024))
+              times,rss=[],[]
+              for binary,vals in records.items():
+                  xs,ys=zip(*vals)
+                  times.append(statistics.median(xs))
+                  rss.append(statistics.median(ys))
+                  print('RAW',label,width,binary,[round(x,2)for x in xs],[round(x,2)for x in ys])
+              print('RESULT',label,width,'ms',*[round(x,3)for x in times],'peak MiB',*[round(x,2)for x in rss],'wins',sum(x[0]>z[0] for x,z in zip(*records.values())))
+          # A single oversized TSV record, followed by one short record without a final newline.
+          seq=b'0123456789ABCDEF'*(1<<20)+b'Q'
+          qual=b'!'*len(seq)
+          for fastq in (False,True):
+              data=b'long\t'+seq+(b'\t'+qual if fastq else b'')+b'\r\nshort\tX'
+              for w in ([None,60] if fastq else [None,0,1]):
+                  if fastq:expected=b'@long\n'+wrap(seq,w)+b'+\n'+wrap(qual,w)
+                  else:expected=b'>long\n'+wrap(seq,60 if w is None else w)
+                  measure('single-fastq' if fastq else 'single-fasta',data,expected+b'>short\nX\n',w)
+          tsv=subprocess.check_output(['./before','fx2tab','tests/pcs109_5k.fq'])
+          rows=[line.split(b'\t',3)[:3]for line in tsv.split(b'\n')if line]
+          assert rows and all(len(t)==3 and len(t[1])==len(t[2])>0 for t in rows)
+          print('FIXTURE','pcs109_5k.fq',len(rows),'max length',max(len(t[1])for t in rows))
+          for w in (None,60):
+              expected=b''.join(b'@'+name+b'\n'+wrap(s,w)+b'+\n'+wrap(q,w)for name,s,q in rows)
+              measure('pcs109_5k.fq',tsv,expected,w)
+          print('MATCH 140 complete outputs including 28 warmups')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
