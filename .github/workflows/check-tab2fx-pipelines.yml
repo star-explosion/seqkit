@@ -1,0 +1,89 @@
+name: Compare complete tab2fx pipelines with the same producer
+on:
+  push:
+    branches: ['verify/tab2fx-pipeline-619e302']
+permissions:
+  contents: read
+jobs:
+  pipelines:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 619e3026b574450ffb2df8018daf095f18db23ee
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 619e3026b574450ffb2df8018daf095f18db23ee
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Time both commands and compare against an independent formatter
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import statistics as st, subprocess as sp, time, os
+          os.environ.pop('SEQKIT_THREADS',None)
+          exe=['./before','./direct']
+          out=Path('out.txt')
+          print('ENV',os.sched_getaffinity(0))
+          def decode(data):
+              output=bytearray()
+              for line in data.splitlines():
+                  name,seq,qual=line.split(b'\t',3)[:3]
+                  assert name and seq and (not qual or len(seq)==len(qual))
+                  if qual:
+                      output.extend(b'@'+name+b'\n'+seq+b'\n+\n'+qual+b'\n')
+                  else:
+                      output.extend(b'>'+name+b'\n'+b'\n'.join(seq[i:i+60] for i in range(0,len(seq),60))+b'\n')
+              return bytes(output)
+          def run(first,second,expected):
+              start=time.perf_counter_ns()
+              with out.open('wb') as target:
+                  with sp.Popen(first,stdout=sp.PIPE) as producer:
+                      with sp.Popen([second,'tab2fx','-'],stdin=producer.stdout,stdout=target) as consumer:
+                          producer.stdout.close()
+                          c=consumer.wait()
+                          p=producer.wait()
+              elapsed=(time.perf_counter_ns()-start)/1e6
+              assert p==c==0,(first,second,p,c)
+              assert out.read_bytes()==expected
+              return elapsed
+          verified=0
+          for tag,source in [('hairpin','tests/hairpin.fa'),('reads','tests/Illimina1.8.fq.gz'),('long','tests/nanopore.fq.gz')]:
+              plain=['./before','fx2tab',source]
+              more=['./before','fx2tab','-l','-g',source]
+              tsv=sp.check_output(plain)
+              ref=decode(tsv)
+              assert ref==decode(sp.check_output(more))
+              Path('input.tsv').write_bytes(tsv)
+              print('INPUT',tag,source,tsv.count(b'\n'),len(tsv),len(ref))
+              for mode,producer in [('cat',['cat','input.tsv']),('plain',plain),('annotated',more)]:
+                  samples=[[],[]]
+                  for n in range(-2,16):
+                      for i in ((0,1) if n%2==0 else (1,0)):
+                          elapsed=run(producer,exe[i],ref)
+                          verified+=1
+                          if n>=0:
+                              samples[i].append(elapsed)
+                  a,b=map(st.median,samples)
+                  print('RESULT',tag,mode,round(a,3),round(b,3),round((1-b/a)*100,2),sum(x>y for x,y in zip(*samples)),'of 16')
+                  print('TIMES',tag,mode,[[round(ms,3) for ms in row]for row in samples])
+          assert verified==324
+          print('MATCH',verified,'pairs of zero exit codes and exact output bytes')
+          PY
