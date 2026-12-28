@@ -1,0 +1,147 @@
+name: Check tab2fx on Windows with mixed file boundaries
+on:
+  push:
+    branches: ['verify/tab2fx-windows-619e302']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        with:
+          ref: 619e3026b574450ffb2df8018daf095f18db23ee
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Build both Windows executables and verify sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 619e3026b574450ffb2df8018daf095f18db23ee
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          git diff --check HEAD^ HEAD
+          git config --local core.autocrlf false
+          git worktree add --detach ../original HEAD^
+          root=$(pwd)
+          echo "ENV $(go version) $(go env GOOS GOARCH)"
+          (cd ../original && go build -mod=readonly -o "$root/before.exe" ./seqkit)
+          go build -mod=readonly -o after.exe ./seqkit
+          go version -m after.exe | grep -F 'vcs.revision=619e3026b574450ffb2df8018daf095f18db23ee'
+          go version -m before.exe | grep -F 'vcs.revision=cbd93cdbf6dc4af28c58a0aeb566092b7b72e400'
+      - name: Check independent outputs for scanner limits, repeated long records and compression
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import gzip,platform,subprocess,statistics,time
+          from pathlib import Path
+          bins=[str(Path(n+'.exe').resolve()) for n in ('before','after')]
+          print('ENV',platform.platform(),platform.processor())
+          def wrap(s,w):
+              if not w or not s: return s+b'\n'
+              return b'\n'.join(s[i:i+w]for i in range(0,len(s),w))+b'\n'
+          def seq(pattern,n):
+              return (pattern*(n//len(pattern)+1))[:n]
+          def fixture(w):
+              raw=bytearray(b'# header\r\n// ignored\r\n')
+              expected=bytearray()
+              sizes=[1,59,60,61,4095,4096,4097,32767,32768,32769,65535,65536,65537,131071,131072,131073,1048583,3]
+              for i,n in enumerate(sizes+list(reversed(sizes))+[137]*600):
+                  name=('r%d sample '%i).encode()+bytes([0xce,0xbc])
+                  if i in (9,17): name+=b'x'*65539
+                  bases=seq(b'ACNT'+bytes([65+i%20]),n)
+                  quality=seq(b'!+~@'+bytes([34+i%80]),n)
+                  if i%3==0:
+                      raw+=name+b'\t'+bases+b'\n'
+                      expected+=b'>'+name+b'\n'+wrap(bases,60 if w is None else w)
+                  else:
+                      raw+=name+b'\t'+bases+b'\t'+quality+b'\tignore\tx\r\n'
+                      expected+=b'@'+name+b'\n'+wrap(bases,w)+b'+\n'+wrap(quality,w)
+              raw+=b'empty\t\t\textra'
+              expected+=b'@empty\n\n+\n\n'
+              return raw,expected
+          Path('empty.tsv').write_bytes(b'')
+          Path('next file.tsv').write_bytes(b'next\tACCT\t\tannotation')
+          runs=0
+          for w in (None,0,61):
+              raw,ref=fixture(w)
+              flags=[] if w is None else ['-w',str(w)]
+              Path('mixed data.tsv.gz').write_bytes(gzip.compress(raw,mtime=0))
+              for ext,opts in [('txt',[]),('gz',['--out-gzip']),('bgzf',[])]:
+                  for i,exe in enumerate(bins):
+                      dest=Path(f'result-{w}-{i}.'+ext)
+                      args=[exe,'tab2fx','-j','4',*flags,*opts,'-o',str(dest),'mixed data.tsv.gz','empty.tsv','next file.tsv']
+                      p=subprocess.run(args,capture_output=True,timeout=60)
+                      assert p.returncode==0,(args,p.stderr[-480:])
+                      out=dest.read_bytes()
+                      if ext!='txt':
+                          assert (out[:4]==b'\x1f\x8b\x08\x04' and out[12:16]==b'BC\x02\0')==(ext=='bgzf')
+                          out=gzip.decompress(out)
+                      assert out==ref+b'>next\nACCT\n',(len(out),len(ref),w,ext)
+                      runs+=1
+              for exe in bins:
+                  p=subprocess.run([exe,'tab2fx',*flags],input=raw,capture_output=True,timeout=60)
+                  assert p.returncode==0 and p.stdout==ref,(p.returncode,p.stderr[-200:])
+                  runs+=1
+              print('MATCH width',w,'file and stdin bytes',len(ref))
+          assert runs==24
+          print('MATCH',runs,'conversions across both executables')
+          ok=bad=0
+          for cap in [4096,65536,131072]:
+              for suffix in [b'\n',b'\r\n',b'']:
+                  for delta in [-2,-1,0,1]:
+                      n=cap+delta
+                      line=b'id\t'+b'C'*(n-3)
+                      data=b'first\tAG\t!!\r\n'+line+suffix
+                      pair=[subprocess.run([exe,'tab2fx','-b',str(cap),'-w','0'],capture_output=True,input=data,timeout=15) for exe in bins]
+                      a,b=pair
+                      assert (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr),(cap,delta,suffix)
+                      if a.returncode==0:
+                          assert a.stdout==b'@first\nAG\n+\n!!\n>id\n'+line[3:]+b'\n'
+                          ok+=1
+                      else:
+                          assert b'token too long' in a.stderr.lower(),a.stderr[:210]
+                          bad+=1
+          assert ok and bad and ok+bad==36
+          print('CONTROL scanner boundary',ok,'valid',bad,'errors incl exact stderr')
+          source=Path('tests/pcs109_5k.fq')
+          assert source.is_file()
+          tsv=subprocess.check_output([bins[0],'fx2tab',str(source)],timeout=45)
+          rows=[line.split(b'\t',3)[:3] for line in tsv.split(b'\n')if line]
+          assert len(rows)==5000 and all(len(row)==3 and len(row[1])==len(row[2])>0 for row in rows)
+          Path('reads.tsv').write_bytes(tsv)
+          for w in (None,60):
+              flags=[] if w is None else ['-w',str(w)]
+              ref=b''.join(b'@'+name+b'\n'+wrap(s,w)+b'+\n'+wrap(q,w)for name,s,q in rows)
+              times=[[],[]]
+              for k in range(-2,14):
+                  for i in ([0,1] if k%2 else [1,0]):
+                      with open('converted.fq','wb') as out:
+                          start=time.perf_counter_ns()
+                          subprocess.run([bins[i],'tab2fx',*flags,'reads.tsv'],stdout=out,check=True)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                      assert Path('converted.fq').read_bytes()==ref
+                      if k>=0: times[i].append(elapsed)
+              print('RESULT native CLI',w,'median ms',*[round(statistics.median(t),3) for t in times],'wins',sum(a>b for a,b in zip(*times)),'of 14')
+          print('MATCH 64 Windows FASTQ outputs including warmups')
+          PY
+          git diff --exit-code HEAD -- go.mod go.sum seqkit
+      - name: Run all tab2fx Go tests on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -v -run '^TestTab2fx' ./seqkit/cmd
+          git diff --exit-code HEAD -- go.mod go.sum seqkit
