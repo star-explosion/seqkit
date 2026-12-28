@@ -1,0 +1,106 @@
+name: Compare the length-sort example with plain, BGZF and gzip output
+on:
+  push:
+    branches: ['verify/tab2fx-doc-wait-619e302']
+permissions:
+  contents: read
+jobs:
+  pipelines:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 619e3026b574450ffb2df8018daf095f18db23ee
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 619e3026b574450ffb2df8018daf095f18db23ee
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Check and time the length-sorting pipeline from doc/docs/usage.md
+        run: |
+          python3 -u - <<'PY'
+          import gzip, os, statistics, subprocess as sp, time
+          from pathlib import Path
+          os.environ['LC_ALL']='C'
+          os.environ.pop('SEQKIT_THREADS',None)
+          print('ENV blocking wait',sp.__file__,os.cpu_count(),os.sched_getaffinity(0))
+          doc=Path('doc/docs/usage.md').read_text()
+          assert 'zcat hairpin.fa.gz' in doc and 'seqkit fx2tab -l' in doc and '-n -k4,4' in doc
+          versions=['./before','./direct']
+          def reference(inp):
+              raw=sp.check_output(['./before','fx2tab','-l',str(inp)])
+              rows=[]
+              for line in raw.splitlines():
+                  name,seq,qual,length=line.split(b'\t')
+                  assert name and len(seq)==int(length)>0 and (not qual or len(qual)==len(seq))
+                  if qual:
+                      record=b'@'+name+b'\n'+seq+b'\n+\n'+qual+b'\n'
+                  else:
+                      record=b'>'+name+b'\n'+b'\n'.join(seq[i:i+60]for i in range(0,len(seq),60))+b'\n'
+                  rows.append((int(length),line,record))
+              assert rows and len(rows)>1 and len({r[1] for r in rows})>1
+              if inp.name=="hairpin.fa.gz":assert len(set(row[0]for row in rows))==441
+              print('INPUT',str(inp),len(rows),len(raw),len(set(r[0]for r in rows)),min(r[0] for r in rows),max(r[0] for r in rows))
+              return b''.join(r[-1]for r in sorted(rows))
+          def convert(inp,exe,mode,ref):
+              dst=Path('result.txt' if mode=='plain' else 'result.gz')
+              dst.unlink(missing_ok=True)
+              flags=[] if mode=='plain' else ['-o',str(dst)]
+              if mode=='gzip':flags+=['--out-gzip']
+              tic=time.perf_counter_ns()
+              with sp.Popen(['zcat',str(inp)],stdout=sp.PIPE) as unzip:
+                  with sp.Popen(['./before','fx2tab','-l'],stdin=unzip.stdout,stdout=sp.PIPE) as table:
+                      unzip.stdout.close()
+                      with sp.Popen(['sort','-t','\t','-n','-k4,4'],stdin=table.stdout,stdout=sp.PIPE) as ordered:
+                          table.stdout.close()
+                          with (dst.open('wb') if mode=='plain' else open(os.devnull,'wb')) as stream:
+                              with sp.Popen([exe,'tab2fx',*flags],stdin=ordered.stdout,stdout=stream) as final:
+                                  ordered.stdout.close()
+                                  assert final.wait()==0
+                          assert ordered.wait()==0
+                      assert table.wait()==0
+                  assert unzip.wait()==0
+              elapsed=(time.perf_counter_ns()-tic)/1e6
+              data=dst.read_bytes()
+              if mode!='plain':
+                  assert data[:3]==b'\x1f\x8b\x08'
+                  assert (data[12:16]==b'BC\x02\x00')==(mode=='bgzf')
+                  data=gzip.decompress(data)
+              assert data==ref,(inp,exe,mode,len(data),len(ref))
+              return elapsed
+          hairpin=Path('hairpin.fa.gz')
+          hairpin.write_bytes(gzip.compress(Path('tests/hairpin.fa').read_bytes(),mtime=0))
+          count=0
+          for inp in [hairpin,Path('tests/Illimina1.8.fq.gz'),Path('tests/nanopore.fq.gz')]:
+              ref=reference(inp)
+              for mode in ('plain','bgzf','gzip'):
+                  samples=[[],[]]
+                  for i in range(-2,12):
+                      for k in ((0,1)if i%2==0 else (1,0)):
+                          ms=convert(inp,versions[k],mode,ref)
+                          count+=1
+                          if i>=0:samples[k].append(ms)
+                  a,b=map(statistics.median,samples)
+                  print('RESULT',str(inp),mode,'ms',round(a,3),round(b,3),'saved %',round(100*(1-b/a),2),'wins',sum(x>y for x,y in zip(*samples)),'/12')
+                  print('SAMPLES',samples)
+          assert count==252
+          print('MATCH',count,'full pipelines including warmups, all stage exit statuses zero, exact bytes after decompression')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
