@@ -1,0 +1,617 @@
+name: Check tab2fx field writes and buffer reuse on Linux and Windows
+on:
+  push:
+    branches: ['verify/reuse-tab2fx-5b313fa']
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Compare exit codes and byte streams for normal and invalid input
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import filecmp, gzip, os, subprocess, random, time, statistics, sys
+          import itertools
+          versions=('./before','./direct')
+          rng=random.Random(608)
+          def invoke(exe,data,args=()):
+              return subprocess.run([exe,'tab2fx',*args],input=data,capture_output=True,timeout=20)
+          cases=[]
+          for width in [[],['-w','0'],['-w','1'],['-w','5'],['-w','60']]:
+              for raw in [b'',b'\r\n#head\r\n//note\r\n',b'bad',b'id\t',b'\t\t',b'space name\tDATA\t1234\tignored\tother',b'a\t123\t12',b'alpha\txy\t12\nbeta\txy\t',b'ab\tzx\t99\ncd\tgh\nempty\t\t',b'cafe\xc3\xa9\t\x80\x00\t12\r\r\n',b't\t12\t34\t'+b'x'*130000+b'\na\t23\t45',b'a\t'+b'X'*65536+b'\t'+b'!'*65536]:
+                  cases.append((raw,width))
+          for limit in [12,128,65536]:
+              for n in [limit-1,limit,limit+1]:
+                  cases.append((b'h\t'+b'x'*(n-2)+b'\n',['-b',str(limit)]))
+          for i in range(18):
+              data=bytearray()
+              for j in range(300):
+                  n=rng.randrange(0,150)
+                  x=bytes(rng.choices(b'abcdefghij .-0123456789',k=n))
+                  row=[b'id_'+str(j).encode(),x]
+                  if i%2:row.append(b'!'*n)
+                  if i%3==0:
+                      if len(row)==2:row.append(b'')
+                      row.extend([b'junk',b'ignored'])
+                  data.extend(b'\t'.join(row)+rng.choice([b'\r\n',b'\n']))
+              cases.append((bytes(data),['-w',str(i)]))
+          cases += [(b'@skip\tfoo\n!ignore\nid\tbar\n',['-p','@,!']),(b'a\tb\n',['-p','']),('é comment\nx\t3'.encode(),['-p','é'])]
+          fail=0
+          for i,(raw,args) in enumerate(cases):
+              a,b=(invoke(v,raw,args) for v in versions)
+              assert (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr),(i,args,a.stderr[:160],b.stderr[:160])
+              fail+=bool(a.returncode)
+          print('CONTROL',len(cases),'matching CLI cases including',fail,'matching errors')
+          assert len(cases)==90 and fail==21
+          PY
+      - name: Run Go tests
+        if: success() || failure()
+        run: |
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+          go test -mod=readonly -count=1 -timeout 12m ./...
+
+  shell:
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [before, after]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: checks
+          repository: ryanlayer/ssshtest
+          ref: fd3155a7afb39e9bbb77117c2033b4e7a3114579
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: csv
+          repository: shenwei356/csvtk
+          ref: d837219d660af8f874100b385fcfc181e44c777b
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - name: Verify source, unchanged test script and pinned dependencies
+        env:
+          VERSION: ${{ matrix.revision }}
+        run: |
+          test "$(git -C checks rev-parse HEAD)" = fd3155a7afb39e9bbb77117c2033b4e7a3114579
+          test "$(git -C csv rev-parse HEAD)" = d837219d660af8f874100b385fcfc181e44c777b
+          cd source
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --exit-code HEAD^ HEAD -- tests go.mod go.sum
+          if [ "$VERSION" = before ]; then git checkout --detach HEAD^; fi
+          echo "INPUT $VERSION $(git rev-parse HEAD)"
+          git diff --exit-code HEAD
+          cp ../checks/ssshtest .
+          go version
+          mkdir -p ../bin
+          (cd ../csv && go build -mod=readonly -o ../bin/csvtk ./csvtk)
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+          ../bin/csvtk version
+          go build -mod=readonly -o seqkit/seqkit ./seqkit
+          ./seqkit/seqkit version
+          git diff --exit-code HEAD -- go.mod go.sum seqkit/cmd tests/test.sh
+      - name: Run tests/test.sh unchanged from the repository root
+        working-directory: source
+        env:
+          VERSION: ${{ matrix.revision }}
+          TMPDIR: ${{ github.workspace }}/shell-work
+        run: |
+          set -o pipefail
+          mkdir -p "$TMPDIR"
+          test "$(command -v csvtk)" = "$GITHUB_WORKSPACE/bin/csvtk"
+          test -f ssshtest
+          bash ./tests/test.sh 2>&1 | tee ../shell.log
+          git diff --exit-code HEAD -- go.mod go.sum seqkit/cmd tests/test.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,re
+          log=re.sub(r'\x1b\[[0-9;]*m','',Path('../shell.log').read_text(errors='replace'))
+          totals={name:int(n) for n,name in re.findall(r'(?m)^\s*(\d+)\s+(Tests|Successes|Failures)\s*$',log)}
+          print('RESULT',os.environ['VERSION'],totals)
+          assert totals['Tests']==totals['Successes']>=70 and totals['Failures']==0
+          for name in ['fx2tab_tab2fx','fq2fa','faidx_region']:
+              assert name in log,name
+          print('CONTROL tab2fx round-trip, two-column conversion, and last case present')
+          PY
+
+  race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -race -mod=readonly -o checked ./seqkit
+          go version -m checked | grep -F -- '-race=true'
+          go test -race -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Cross-check independently decoded streams, multi-file resets and short reads
+        env:
+          GORACE: 'halt_on_error=1 atexit_sleep_ms=0'
+        run: |
+          python -m pip install --only-binary=:all: lz4 zstandard
+          python -u - <<'PY'
+          from pathlib import Path
+          import bz2,gzip,io,lzma,subprocess,sys
+          import lz4.frame, zstandard
+          def zstd_decode(data):
+              with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data),read_across_frames=True) as rd:
+                  return rd.read()
+          modes=[
+              ('plain','.out',[],lambda x:x),
+              ('bgzf','.bgzf',[],gzip.decompress),
+              ('gzip','.gz',['--out-gzip'],gzip.decompress),
+              ('zstd','.zst',[],zstd_decode),
+              ('lz4','.lz4',[],lz4.frame.decompress),
+              ('xz','.xz',[],lzma.decompress),
+              ('bzip2','.bz2',[],bz2.decompress)]
+          def field(pattern,n):
+              return (pattern*(n//len(pattern)+1))[:n]
+          def wrap(s,w):
+              if not w: return s+b'\n'
+              return b'\n'.join(s[i:i+w] for i in range(0,len(s),w))+b'\n'
+          def fixture(w):
+              raw=bytearray(b'# ignored\r\n// ignored\r\n\r\n')
+              ref=bytearray()
+              lens=[1,59,60,61,4095,4096,4097,32767,32768,32769,65535,65536,65537,131075,1048591]
+              for i,n in enumerate(lens+[100+(j*31)%277 for j in range(2000)]):
+                  name=('row %d μ'%i).encode()
+                  if i==4: name+=b'x'*65538
+                  seq=field(b'ACGTTAGC'[(i%6):]+b'NN',n)
+                  qual=field(bytes([33+i%50])+b'!+@~',n)
+                  if i%4==1:
+                      raw+=name+b'\t'+seq+b'\n'
+                      ref+=b'>'+name+b'\n'+wrap(seq,w if w is not None else 60)
+                  else:
+                      raw+=name+b'\t'+seq+b'\t'+qual+b'\tdiscard\tme\r\n'
+                      ref+=b'@'+name+b'\n'+wrap(seq,w)+b'+\n'+wrap(qual,w)
+              raw+=b'empty\t\t\tannotation'
+              ref+=b'@empty\n\n+\n\n'
+              # An empty quality field starts a fresh FASTA stream in the next file.
+              suffix=b'next\tACAG\t\tq\n'
+              ref+=b'>next\n'+wrap(b'ACAG',w if w is not None else 60)
+              return bytes(raw),suffix,bytes(ref)
+          Path('zero.tsv').write_bytes(b'')
+          count=0
+          for width,threads in [(None,4),(71,8)]:
+              data,suffix,ref=fixture(width)
+              Path('first.tsv.gz').write_bytes(gzip.compress(data,mtime=0))
+              Path('second.tsv').write_bytes(suffix)
+              print('INPUT synthetic TSV, decoded bytes',len(data),len(ref),'width',width,'threads',threads)
+              for mode,ext,opts,decode in modes:
+                  for exe in ['./before','./checked']:
+                      dest=Path('output'+ext)
+                      dest.unlink(missing_ok=True)
+                      flags=[] if width is None else ['-w',str(width)]
+                      args=[exe,'tab2fx','-j',str(threads),*flags,*opts,'-o',str(dest),'first.tsv.gz','zero.tsv','second.tsv']
+                      p=subprocess.run(args,capture_output=True)
+                      assert p.returncode==0 and b'DATA RACE' not in p.stderr,(args,p.returncode,p.stderr[-1600:])
+                      raw=dest.read_bytes()
+                      if mode in ('bgzf','gzip'):
+                          assert (raw[:4]==b'\x1f\x8b\x08\x04' and raw[12:16]==b'BC\x02\0')==(mode=='bgzf')
+                      got=decode(raw)
+                      assert got==ref,(args,len(got),len(ref),got[-80:],ref[-80:])
+                      count+=1
+                  print('MATCH',mode,width,threads,'upstream and race build versus reference')
+          print('RESULT',count,'file conversions, both revisions and independent decoded content matched')
+          # Slow producer and consumer force scan reuse across short pipe reads.
+          data,_,ref=fixture(0)
+          for exe in ['./before','./checked']:
+              import threading
+              p=subprocess.Popen([exe,'tab2fx','-j','4','-w','0','-'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+              def feed():
+                  with p.stdin as sink:
+                      for pos in range(0,len(data),1579):
+                          sink.write(data[pos:pos+1579])
+                          sink.flush()
+              t=threading.Thread(target=feed)
+              t.start()
+              out=bytearray()
+              while part:=p.stdout.read(1021):
+                  out+=part
+              t.join()
+              err=p.stderr.read()
+              assert p.wait()==0 and b'DATA RACE' not in err,err[-1400:]
+              assert out==ref[:-len(b'>next\nACAG\n')]
+          print('MATCH both stdin/stdout streams, 1579-byte writes and 1021-byte reads')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+
+  long:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Compare complete plain file conversions and process peak RSS
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import statistics, subprocess, time
+          def wrap(s,w):
+              if not w or len(s)<=w:return s+b'\n'
+              if w==1:
+                  out=bytearray(b'\n'*(2*len(s)))
+                  out[::2]=s
+                  return bytes(out)
+              return b'\n'.join(s[i:i+w] for i in range(0,len(s),w))+b'\n'
+          def measure(label,data,expected,width):
+              Path('input.tsv').write_bytes(data)
+              args=[] if width is None else ['-w',str(width)]
+              records={'before':[],'direct':[]}
+              print('INPUT',label,width,len(data),len(expected))
+              for trial in range(10):
+                  for binary in (list(records) if trial%2==0 else list(records)[::-1]):
+                      cmd=['/usr/bin/time','-f','%M','-o','peak.txt','./'+binary,'tab2fx',*args,'input.tsv']
+                      with open('output.txt','wb')as f:
+                          start=time.perf_counter_ns()
+                          proc=subprocess.run(cmd,stdout=f,stderr=subprocess.PIPE,timeout=60)
+                          ms=(time.perf_counter_ns()-start)/1e6
+                      assert proc.returncode==0,(binary,proc.stderr[-500:])
+                      assert Path('output.txt').read_bytes()==expected,(label,width,binary,trial)
+                      if trial>=2: records[binary].append((ms,int(Path('peak.txt').read_text())/1024))
+              times,rss=[],[]
+              for binary,vals in records.items():
+                  xs,ys=zip(*vals)
+                  times.append(statistics.median(xs))
+                  rss.append(statistics.median(ys))
+                  print('RAW',label,width,binary,[round(x,2)for x in xs],[round(x,2)for x in ys])
+              print('RESULT',label,width,'ms',*[round(x,3)for x in times],'peak MiB',*[round(x,2)for x in rss],'wins',sum(x[0]>z[0] for x,z in zip(*records.values())))
+          # A single oversized TSV record, followed by one short record without a final newline.
+          seq=b'0123456789ABCDEF'*(1<<20)+b'Q'
+          qual=b'!'*len(seq)
+          for fastq in (False,True):
+              data=b'long\t'+seq+(b'\t'+qual if fastq else b'')+b'\r\nshort\tX'
+              for w in ([None,60] if fastq else [None,0,1]):
+                  if fastq:expected=b'@long\n'+wrap(seq,w)+b'+\n'+wrap(qual,w)
+                  else:expected=b'>long\n'+wrap(seq,60 if w is None else w)
+                  measure('single-fastq' if fastq else 'single-fasta',data,expected+b'>short\nX\n',w)
+          tsv=subprocess.check_output(['./before','fx2tab','tests/pcs109_5k.fq'])
+          rows=[line.split(b'\t',3)[:3]for line in tsv.split(b'\n')if line]
+          assert rows and all(len(t)==3 and len(t[1])==len(t[2])>0 for t in rows)
+          print('FIXTURE','pcs109_5k.fq',len(rows),'max length',max(len(t[1])for t in rows))
+          for w in (None,60):
+              expected=b''.join(b'@'+name+b'\n'+wrap(s,w)+b'+\n'+wrap(q,w)for name,s,q in rows)
+              measure('pcs109_5k.fq',tsv,expected,w)
+          print('MATCH 140 complete outputs including 28 warmups')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+
+  allocations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+          python3 - <<'PY'
+          from pathlib import Path
+          probe="""var start, end runtime.MemStats
+              runtime.ReadMemStats(&start)
+              cmd.Execute()
+              runtime.ReadMemStats(&end)
+              println("MEMSTAT", end.TotalAlloc-start.TotalAlloc, end.Mallocs-start.Mallocs, end.NumGC-start.NumGC)"""
+          for base in (Path('../parent'),Path('.')):
+              path=base/'seqkit/main.go'
+              s=path.read_text()
+              assert s.count('cmd.Execute()')==1
+              path.write_text(s.replace('cmd.Execute()',probe))
+          PY
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before-mem" ./seqkit)
+          go build -mod=readonly -o direct-mem ./seqkit
+          git diff --stat
+          git diff --exit-code HEAD -- seqkit/cmd
+      - name: Check allocation totals through close separately from uninstrumented timing
+        run: |
+          unset SEQKIT_THREADS
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import statistics as st, subprocess as sp, time
+          versions=['./before','./direct']
+          path=Path('table.tsv')
+          out=Path('rebuilt.txt')
+          verified=0
+          def reference(data,width):
+              result=bytearray()
+              for row in data.splitlines():
+                  name,seq,qual=row.split(b'\t')[:3]
+                  assert name and seq and (not qual or len(seq)==len(qual))
+                  result.extend((b'@'if qual else b'>')+name+b'\n')
+                  step=width if width is not None else (0 if qual else 60)
+                  for idx,value in enumerate((seq,qual) if qual else (seq,)):
+                      if idx:result.extend(b'+\n')
+                      if step:
+                          result.extend(b'\n'.join(value[i:i+step]for i in range(0,len(value),step)))
+                      else:result.extend(value)
+                      result.extend(b'\n')
+              return bytes(result)
+          def run(name,ref,width,mem):
+              global verified
+              out.unlink(missing_ok=True)
+              flags=[] if width is None else ['-w',str(width)]
+              cmd=[name+('-mem'if mem else ''),'tab2fx',*flags,'-o',str(out),str(path)]
+              start=time.perf_counter_ns()
+              p=sp.run(cmd,stderr=sp.PIPE,check=True)
+              ms=(time.perf_counter_ns()-start)/1e6
+              assert out.read_bytes()==ref,(cmd,len(ref),out.stat().st_size)
+              verified+=1
+              if not mem:return ms
+              row,=[l for l in p.stderr.splitlines() if l.startswith(b'MEMSTAT ')]
+              return tuple(map(int,row.split()[1:]))
+          for name,src in [('hairpin','tests/hairpin.fa'),('reads','tests/Illimina1.8.fq.gz'),('long','tests/nanopore.fq.gz')]:
+              orig=sp.check_output(['./before','fx2tab',src])
+              annotated=sp.check_output(['./before','fx2tab','-l','-g','-G','-C','N','-B','AT','-a',src])
+              assert all(len(line.split(b'\t'))>=9 for line in annotated.splitlines())
+              assert len(annotated.splitlines())==len(orig.splitlines())
+              assert reference(orig,None)==reference(annotated,None)
+              print('INPUT',name,len(orig),len(annotated),len(orig.splitlines()))
+              for label,data in [('plain',orig),('extras',annotated)]:
+                  path.write_bytes(data)
+                  for width in ([None,0,1,10,60] if label=='extras' and name=='long' else [None]):
+                      ref=reference(data,width)
+                      heap={v:[] for v in versions}
+                      clock={v:[] for v in versions}
+                      for i in range(6):
+                          for exe in (versions if i%2==0 else versions[::-1]):
+                              heap[exe].append(run(exe,ref,width,True))
+                      for i in range(14):
+                          for exe in (versions if i%2==0 else versions[::-1]):
+                              elapsed=run(exe,ref,width,False)
+                              if i>=2:clock[exe].append(elapsed)
+                      a,b=[st.median(x)for x in clock.values()]
+                      mem=[list(map(st.median,zip(*heap[v])))for v in versions]
+                      print('STAT',name,label,width,mem,round(a,4),round(b,4),round(100*(1-b/a),2),sum(x>y for x,y in zip(*clock.values())))
+          print('MATCH',verified,'fresh processes matched independent FASTA/FASTQ bytes. STAT bytes allocated, allocation count, collections, ms, percent reduction, wins.')
+          assert verified==400
+          PY
+
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        with:
+          ref: 5b313fa643235baf3bac2c36ca068eff82b29d69
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Build both Windows executables and verify sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          git diff --check HEAD^ HEAD
+          git config --local core.autocrlf false
+          git switch --detach HEAD^
+          test "$(git rev-parse HEAD)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          echo "ENV $(go version) $(go env GOOS GOARCH)"
+          go build -buildvcs=true -mod=readonly -o ../before.exe ./seqkit
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+          git switch --detach 5b313fa643235baf3bac2c36ca068eff82b29d69
+          test "$(git rev-parse HEAD)" = 5b313fa643235baf3bac2c36ca068eff82b29d69
+          go build -buildvcs=true -mod=readonly -o ../after.exe ./seqkit
+          cp ../before.exe ../after.exe .
+          go version -m before.exe | tail -8
+          go version -m after.exe | tail -8
+          go version -m after.exe | grep -F 'vcs.revision=5b313fa643235baf3bac2c36ca068eff82b29d69'
+          go version -m before.exe | grep -F 'vcs.revision=cbd93cdbf6dc4af28c58a0aeb566092b7b72e400'
+      - name: Check independent outputs for scanner limits, repeated long records and compression
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import gzip,platform,subprocess,statistics,time
+          from pathlib import Path
+          bins=[str(Path(n+'.exe').resolve()) for n in ('before','after')]
+          print('ENV',platform.platform(),platform.processor())
+          def wrap(s,w):
+              if not w or not s: return s+b'\n'
+              return b'\n'.join(s[i:i+w]for i in range(0,len(s),w))+b'\n'
+          def seq(pattern,n):
+              return (pattern*(n//len(pattern)+1))[:n]
+          def fixture(w):
+              raw=bytearray(b'# header\r\n// ignored\r\n')
+              expected=bytearray()
+              sizes=[1,59,60,61,4095,4096,4097,32767,32768,32769,65535,65536,65537,131071,131072,131073,1048583,3]
+              for i,n in enumerate(sizes+list(reversed(sizes))+[137]*600):
+                  name=('r%d sample '%i).encode()+bytes([0xce,0xbc])
+                  if i in (9,17): name+=b'x'*65539
+                  bases=seq(b'ACNT'+bytes([65+i%20]),n)
+                  quality=seq(b'!+~@'+bytes([34+i%80]),n)
+                  if i%3==0:
+                      raw+=name+b'\t'+bases+b'\n'
+                      expected+=b'>'+name+b'\n'+wrap(bases,60 if w is None else w)
+                  else:
+                      raw+=name+b'\t'+bases+b'\t'+quality+b'\tignore\tx\r\n'
+                      expected+=b'@'+name+b'\n'+wrap(bases,w)+b'+\n'+wrap(quality,w)
+              raw+=b'empty\t\t\textra'
+              expected+=b'@empty\n\n+\n\n'
+              return raw,expected
+          Path('empty.tsv').write_bytes(b'')
+          Path('next file.tsv').write_bytes(b'next\tACCT\t\tannotation')
+          runs=0
+          for w in (None,0,61):
+              raw,ref=fixture(w)
+              flags=[] if w is None else ['-w',str(w)]
+              Path('mixed data.tsv.gz').write_bytes(gzip.compress(raw,mtime=0))
+              for ext,opts in [('txt',[]),('gz',['--out-gzip']),('bgzf',[])]:
+                  for i,exe in enumerate(bins):
+                      dest=Path(f'result-{w}-{i}.'+ext)
+                      args=[exe,'tab2fx','-j','4',*flags,*opts,'-o',str(dest),'mixed data.tsv.gz','empty.tsv','next file.tsv']
+                      p=subprocess.run(args,capture_output=True,timeout=60)
+                      assert p.returncode==0,(args,p.stderr[-480:])
+                      out=dest.read_bytes()
+                      if ext!='txt':
+                          assert (out[:4]==b'\x1f\x8b\x08\x04' and out[12:16]==b'BC\x02\0')==(ext=='bgzf')
+                          out=gzip.decompress(out)
+                      assert out==ref+b'>next\nACCT\n',(len(out),len(ref),w,ext)
+                      runs+=1
+              for exe in bins:
+                  p=subprocess.run([exe,'tab2fx',*flags],input=raw,capture_output=True,timeout=60)
+                  assert p.returncode==0 and p.stdout==ref,(p.returncode,p.stderr[-200:])
+                  runs+=1
+              print('MATCH width',w,'file and stdin bytes',len(ref))
+          assert runs==24
+          print('MATCH',runs,'conversions across both executables')
+          ok=bad=0
+          for cap in [4096,65536,131072]:
+              for suffix in [b'\n',b'\r\n',b'']:
+                  for delta in [-2,-1,0,1]:
+                      n=cap+delta
+                      line=b'id\t'+b'C'*(n-3)
+                      data=b'first\tAG\t!!\r\n'+line+suffix
+                      pair=[subprocess.run([exe,'tab2fx','-b',str(cap),'-w','0'],capture_output=True,input=data,timeout=15) for exe in bins]
+                      a,b=pair
+                      assert (a.returncode,a.stdout,a.stderr)==(b.returncode,b.stdout,b.stderr),(cap,delta,suffix)
+                      if a.returncode==0:
+                          assert a.stdout==b'@first\nAG\n+\n!!\n>id\n'+line[3:]+b'\n'
+                          ok+=1
+                      else:
+                          assert b'token too long' in a.stderr.lower(),a.stderr[:210]
+                          bad+=1
+          assert ok and bad and ok+bad==36
+          print('CONTROL scanner boundary',ok,'valid',bad,'errors incl exact stderr')
+          source=Path('tests/pcs109_5k.fq')
+          assert source.is_file()
+          tsv=subprocess.check_output([bins[0],'fx2tab',str(source)],timeout=45)
+          rows=[line.split(b'\t',3)[:3] for line in tsv.split(b'\n')if line]
+          assert len(rows)==5000 and all(len(row)==3 and len(row[1])==len(row[2])>0 for row in rows)
+          Path('reads.tsv').write_bytes(tsv)
+          for w in (None,60):
+              flags=[] if w is None else ['-w',str(w)]
+              ref=b''.join(b'@'+name+b'\n'+wrap(s,w)+b'+\n'+wrap(q,w)for name,s,q in rows)
+              times=[[],[]]
+              for k in range(-2,14):
+                  for i in ([0,1] if k%2 else [1,0]):
+                      with open('converted.fq','wb') as out:
+                          start=time.perf_counter_ns()
+                          subprocess.run([bins[i],'tab2fx',*flags,'reads.tsv'],stdout=out,check=True)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                      assert Path('converted.fq').read_bytes()==ref
+                      if k>=0: times[i].append(elapsed)
+              print('RESULT native CLI',w,'median ms',*[round(statistics.median(t),3) for t in times],'wins',sum(a>b for a,b in zip(*times)),'of 14')
+          print('MATCH 64 Windows FASTQ outputs including warmups')
+          PY
+          git diff --exit-code HEAD -- go.mod go.sum seqkit
+      - name: Run all tab2fx Go tests on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -v -run '^TestTab2fx' ./seqkit/cmd
+          git diff --exit-code HEAD -- go.mod go.sum seqkit
