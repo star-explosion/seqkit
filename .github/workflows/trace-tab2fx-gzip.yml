@@ -1,0 +1,140 @@
+name: Check gzip writer calls using a separate copy of the pinned dependency
+on:
+  push:
+    branches: ['verify/tab2fx-gzip-calls-4e1868a']
+permissions:
+  contents: read
+jobs:
+  gzip_trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          git worktree add --detach ../previous 93dd51a306991880d74eaf1347cf8f24d86e0649
+          (cd ../previous && go build -mod=readonly -o "$GITHUB_WORKSPACE/direct" ./seqkit)
+          go build -mod=readonly -o paired ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Compare original files and trace exact input to xopen before compression
+        run: |
+          set -euo pipefail
+          go list -m github.com/shenwei356/xopen github.com/klauspost/pgzip
+          python3 - <<'PY'
+          import json,subprocess as sp
+          from pathlib import Path
+          dep=Path(sp.check_output(['go','list','-f','{{.Dir}}','github.com/shenwei356/xopen'],text=True).strip())/'xopen.go'
+          code=dep.read_text()
+          old='func (w *gzipWriter) Write(p []byte) (int, error) {'
+          insert=r'''
+              logFile, err := os.OpenFile(os.Getenv("TRACE_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+              if err != nil {panic(err)}
+              if _,err=fmt.Fprintf(logFile,"%d\n",len(p));err!=nil {panic(err)}
+              if _,err=logFile.Write(p);err!=nil {panic(err)}
+              if err=logFile.Close();err!=nil {panic(err)}
+          '''
+          assert code.count(old)==1
+          temp=Path('overlay').resolve()
+          temp.mkdir()
+          import shutil
+          copy=temp/'xopen'
+          shutil.copytree(dep.parent,copy)
+          modified=copy/'xopen.go'
+          assert not modified.samefile(dep)
+          modified.chmod(0o644)
+          modified.write_text(code.replace(old,old+insert))
+          for src,tag in [(Path('../parent'),'before'),(Path('../previous'),'direct'),(Path('.'),'paired')]:
+              mod=temp/(tag+'.mod')
+              mod.write_bytes((src/'go.mod').read_bytes())
+              mod.with_suffix('.sum').write_bytes((src/'go.sum').read_bytes())
+              sp.run(['go','mod','edit','-modfile='+str(mod),'-replace=github.com/shenwei356/xopen='+str(copy)],cwd=src,check=True)
+              selected=sp.check_output(['go','list','-mod=readonly','-modfile='+str(mod),'-f','{{.Dir}}','github.com/shenwei356/xopen'],text=True,cwd=src)
+              assert copy.samefile(selected.strip())
+              sp.run(['go','build','-mod=readonly','-modfile='+str(mod),'-o',str(Path(tag+'-trace').resolve()),'./seqkit'],check=True,cwd=src)
+              sp.run(['git','diff','--exit-code','HEAD','--','seqkit','go.mod','go.sum'],check=True,cwd=src)
+          assert dep.read_text()==code
+          PY
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import os, gzip, subprocess as sp, itertools, random, collections, zlib, io
+          rng=random.Random(912)
+          for n in (32767,65536,151321,587654,2187349):
+              seq=bytes(rng.choices(b'ACGTN',k=n))
+              qual=bytes(rng.choices(b'!ABCDEFGH?@+~*',k=n))
+          tsv=b'xx\t'+seq+b'\t'+qual+b'\tignored\r\n'
+          versions=('before','direct','paired')
+          def invoke(exe,payload,mode,trace=False):
+              path=Path('output.gz')
+              path.unlink(missing_ok=True)
+              log=Path('writer.trace')
+              log.unlink(missing_ok=True)
+              cmd=['./'+exe+('-trace'if trace else''),'tab2fx','-j','1','-o',str(path),'--out-gzip']+mode+['-']
+              p=sp.run(cmd,input=payload,capture_output=True,env={**os.environ,'TRACE_FILE':str(log)},timeout=30)
+              assert not p.stdout and path.is_file(),(cmd,p.returncode,p.stderr[:160])
+              calls=[]
+              if trace:
+                  with log.open('rb')as f:
+                      while line:=f.readline():
+                          n=int(line)
+                          calls.append(f.read(n))
+                          assert len(calls[-1])==n
+              return p.returncode,p.stderr,path.read_bytes(),calls
+          for mode in ([],['-w','60']):
+              def wrap(x):return b'\n'.join(x[i:i+60]for i in range(0,len(x),60)) if mode else x
+              ref=b'@xx\n'+wrap(seq)+b'\n+\n'+wrap(qual)+b'\n'
+              good=invoke('before',tsv,mode)
+              assert good[:2]==(0,b'')and gzip.decompress(good[2])==ref
+              bad=tsv+b'no-tabs\n'
+              failure=invoke('before',bad,mode)
+              assert failure[0]!=0 and b'at least two columns needed' in failure[1]
+              print('CHECK',mode,'valid compressed bytes',len(good[2]),'expected decoded',len(ref),'error exit',failure[0])
+              for valid in (True,False):
+                  baseline=None
+                  for revision in versions:
+                      for rep in range(3):
+                          result=invoke(revision,tsv if valid else bad,mode,True)
+                          assert result[:2]==(good if valid else failure)[:2]
+                          if baseline is None:baseline=result[3]
+                          assert result[3]==baseline
+                          uncompressed=b''.join(result[3])
+                          assert uncompressed and ref.startswith(uncompressed)
+                          assert good[2].startswith(result[2])
+                          if valid:assert uncompressed==ref and result[2]==good[2]
+                  print('MATCH',mode,'valid',valid,'3 binaries x 3 runs identical compressor calls, lengths',[len(x)for x in baseline],'total',len(b''.join(baseline)))
+              lengths={v:collections.Counter() for v in versions}
+              decoded={}
+              for order in list(itertools.permutations(versions))*5:
+                  for exe in order:
+                      rc,err,data,_=invoke(exe,bad,mode)
+                      assert (rc,err)==failure[:2]
+                      assert good[2].startswith(data),(exe,mode,len(data))
+                      stream=zlib.decompressobj(31)
+                      prefix=stream.decompress(data)
+                      assert ref.startswith(prefix) and not stream.eof
+                      lengths[exe][len(data)]+=1
+                      decoded[len(data)]=len(prefix)
+              for exe in versions:
+                  assert invoke(exe,tsv,mode)==good
+                  print('RESULT',mode,exe,'gzip prefix byte counts',dict(lengths[exe]))
+              print('CHECK',mode,'incomplete compressed to decoded prefix lengths',decoded)
+          print('PASS 180 uninstrumented late errors and 36 per-call traces. Successful gzip files byte equal. Failed outputs incomplete.')
+          PY
