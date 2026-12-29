@@ -1,0 +1,86 @@
+name: Repeat wrapping timings either side of 64 KiB with interleaved cases
+on:
+  push:
+    branches: ['verify/tab2fx-64k-repeat-4e1868a']
+permissions:
+  contents: read
+jobs:
+  sizes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          git worktree add --detach ../previous 93dd51a306991880d74eaf1347cf8f24d86e0649
+          (cd ../previous && go build -mod=readonly -o "$GITHUB_WORKSPACE/direct" ./seqkit)
+          go build -mod=readonly -o paired ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Verify interleaved widths with default threads and one thread
+        run: |
+          set -euo pipefail
+          unset SEQKIT_THREADS
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/nanoporetech/dorado/645d4e4fa64d8e964f1663a22cacd0b934281178/tests/data/read_correction/reads.fq -o dorado.fq
+          test "$(stat -c %s dorado.fq)" = 900520
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import itertools, random, statistics as st, subprocess as sp, time
+          print('THREADS',sp.check_output(['./paired','tab2fx','--help'],text=True).split('--threads ')[-1][:106])
+          rows=Path('dorado.fq').read_bytes().splitlines()
+          assert len(rows)==24
+          large=[(rows[i][1:].split()[0],rows[i+1],rows[i+3])for i in range(0,len(rows),4)if len(rows[i+1])>65536]
+          assert len(large)==3 and sum(len(s)for _,s,q in large)==278708 and all(len(s)==len(q)for _,s,q in large)
+          jobs={}
+          for n in (65535,65536,65537,65538,70000):
+              jobs[str(n)]=[(b'example',(b'ACGT'*(n//4+1))[:n],(b'!@#ABC'*(n//6+1))[:n])]*128
+          jobs['dorado3x28']=large*28
+          def wrap(s):return b'\n'.join(s[i:i+60] for i in range(0,len(s),60))
+          expected={}
+          for name,items in jobs.items():
+              expected[name]=b''.join(b'@'+k+b'\n'+wrap(s)+b'\n+\n'+wrap(q)+b'\n' for k,s,q in items)
+              Path(name+'.tsv').write_bytes(b''.join(b'\t'.join(row)+b'\n' for row in items))
+          versions=['./before','./direct','./paired']
+          rng=random.Random(5171)
+          orders=list(itertools.permutations(range(3)))
+          keys=list(itertools.product(jobs,('one','default')))
+          data={key:[[],[],[]]for key in keys}
+          attempts={}
+          for key in keys:
+              labels=orders*3
+              rng.shuffle(labels)
+              attempts[key]=[orders[0]]+labels
+          for r in range(19):
+              rng.shuffle(keys)
+              for key in keys:
+                  name,cpu=key
+                  args=['tab2fx','-o','out.fq','-w','60',name+'.tsv']+(['-j','1'] if cpu=='one' else [])
+                  for i in attempts[key][r]:
+                      t=time.perf_counter_ns()
+                      p=sp.run([versions[i]]+args,check=True,stdout=sp.PIPE,stderr=sp.PIPE)
+                      ms=(time.perf_counter_ns()-t)/1e6
+                      assert not p.stdout and not p.stderr and Path('out.fq').read_bytes()==expected[name]
+                      if r:data[key][i].append(ms)
+          for (name,cpu),series in data.items():
+              print('TIMES',name,cpu,[[round(t,3)for t in x]for x in series])
+              print('RESULT',name,cpu,'ms',[round(st.median(x),3)for x in series],'paired vs upstream / previous median savings and wins',[(round(st.median((1-b/a)*100 for a,b in zip(x,series[-1])),2),sum(a>b for a,b in zip(x,series[-1])))for x in series[:2]])
+          print('PASS',len(keys)*19*3,'independent output comparisons')
+          PY
