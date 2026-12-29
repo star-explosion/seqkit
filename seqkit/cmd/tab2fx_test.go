@@ -67,3 +67,33 @@ func TestTab2fxEmptyInputs(t *testing.T) {
 		}
 	}
 }
+
+// TestTab2fxFieldBoundaries distinguishes a missing quality column from an empty one.
+func TestTab2fxFieldBoundaries(t *testing.T) {
+	input := "# ignored\r\n// also ignored\r\n\r\n" +
+		"first\tAC\t!!\textra\r\n" +
+		"two fields\tGT\r\n" +
+		"empty\t\t\tignored\r\n" +
+		"last\tAG\t12\t" + strings.Repeat("x", 70000)
+	want := "@first\nAC\n+\n!!\n>two fields\nGT\n@empty\n\n+\n\n@last\nAG\n+\n12\n"
+	out, stderr, err := runCLI(t, input, "tab2fx")
+	if err != nil || out != want {
+		t.Fatalf("got %q, want %q: %v %s", out, want, err, stderr)
+	}
+}
+
+func TestTab2fxLongFASTQFields(t *testing.T) {
+	name := strings.Repeat("r", 150000)
+	seq := strings.Repeat("ACGT", 40000)
+	qual := strings.Repeat("!", len(seq))
+	out, stderr, err := runCLI(t, name+"\t"+seq+"\t"+qual+"\n", "tab2fx")
+	if err != nil || out != "@"+name+"\n"+seq+"\n+\n"+qual+"\n" {
+		t.Fatalf("long FASTQ fields: got %d bytes: %v %s", len(out), err, stderr)
+	}
+	out, stderr, err = runCLI(t, name+"\t"+seq+"\t"+qual+"\n", "tab2fx", "-w", "80")
+	want := "@" + name + "\n" + strings.Repeat(seq[:80]+"\n", len(seq)/80) +
+		"+\n" + strings.Repeat(qual[:80]+"\n", len(qual)/80)
+	if err != nil || out != want {
+		t.Fatalf("wrapped FASTQ fields: got %d bytes: %v %s", len(out), err, stderr)
+	}
+}
