@@ -1,0 +1,114 @@
+name: Measure tab2fx on the bundled short and long FASTQ reads
+on:
+  push:
+    branches: ['verify/tab2fx-compressed-reads-4e1868a']
+permissions:
+  contents: read
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o after ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Test both revisions against the tab2fx cases and run the Go suite
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 ./...
+          cp seqkit/cmd/tab2fx_test.go ../parent/seqkit/cmd/tab2fx_test.go
+          (cd ../parent && go test -mod=readonly -count=1 ./seqkit/cmd -run '^TestTab2fx')
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+      - name: Compare TSV, ordinary gzip input, and compressed output on repository examples
+        run: |
+          set -euo pipefail
+          gzip --version | head -n 1
+          python3 -V
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import gzip, shlex, subprocess as sp, time
+
+          builds = ['./before', './after']
+          for source in ['tests/Illimina1.8.fq.gz', 'tests/pcs109_5k.fq']:
+              tsv = Path('reads.tsv')
+              raw = Path(source).read_bytes()
+              if source.endswith('.gz'):
+                  raw = gzip.decompress(raw)
+              lines = raw.splitlines()
+              assert len(lines) % 4 == 0 and lines
+              rows = []
+              for i in range(0, len(lines), 4):
+                  name, seq, plus, qual = lines[i:i+4]
+                  assert name.startswith(b'@') and plus.startswith(b'+') and len(seq) == len(qual) > 0
+                  rows.append((name[1:], seq, qual))
+              expected_tsv = b''.join(b'\t'.join(row) + b'\n' for row in rows)
+              for exe in builds:
+                  assert sp.check_output([exe,'fx2tab',source]) == expected_tsv
+              tsv.write_bytes(expected_tsv)
+              gz = Path('reads.tsv.gz')
+              with gz.open('wb') as out:
+                  sp.run(['gzip','-n','-c',str(tsv)],stdout=out,check=True)
+              assert gzip.decompress(gz.read_bytes()) == expected_tsv
+              print('PREP ./before fx2tab',source,'> reads.tsv && gzip -n -c reads.tsv > reads.tsv.gz')
+              print('INPUT',source,'records',len(rows),'lengths',min(len(s)for _,s,_ in rows),max(len(s)for _,s,_ in rows),'bytes',len(expected_tsv),gz.stat().st_size)
+              for mode, infile, output, opts in [
+                      ('plain',tsv,'out.fq',[]),
+                      ('inflate',gz,'out.fq',[]),
+                      ('inflate60',gz,'out.fq',['-w','60']),
+                      ('bgzf',gz,'out.fq.gz',[]),
+                      ('gzip',gz,'out.fq.gz',['--out-gzip'])]:
+                  def wrap(x):
+                      return b'\n'.join(x[i:i+60] for i in range(0,len(x),60)) if mode=='inflate60' else x
+                  expected = b''.join(b'@'+n+b'\n'+wrap(s)+b'\n+\n'+wrap(q)+b'\n' for n,s,q in rows)
+                  cmd = ['tab2fx','-j','4',*opts,str(infile),'-o',output]
+                  print('COMMAND',mode,shlex.join([builds[0],*cmd]),'&&',shlex.join([builds[1],*cmd]))
+                  times = {exe:[] for exe in builds}
+                  first = None
+                  path = Path(output)
+                  for n in range(-2,12):
+                      for exe in (builds if n%2==0 else builds[::-1]):
+                          path.unlink(missing_ok=True)
+                          start = time.perf_counter_ns()
+                          p = sp.run([exe,*cmd],capture_output=True,timeout=45)
+                          ms = (time.perf_counter_ns()-start)/1e6
+                          assert p.returncode==0 and not p.stdout and not p.stderr, (p.returncode,p.stderr[:200])
+                          data = path.read_bytes()
+                          if output.endswith('.gz'):
+                              assert data[:3]==b'\x1f\x8b\x08' and (data[12:16]==b'BC\x02\x00')==(mode=='bgzf')
+                              assert gzip.decompress(data)==expected
+                          else:
+                              assert data==expected
+                          if first is None:
+                              first=data
+                          assert first==data,(source,exe,mode,n,len(first),len(data))
+                          if n>=0:
+                              times[exe].append(ms)
+                  a,b = times.values()
+                  assert len(a)==len(b)==12
+                  print('RAW',mode,'ms',a,b)
+                  print('RESULT',source,mode,'ms',round(median(a),3),round(median(b),3),'median paired saving %',round(median(100*(1-y/x) for x,y in zip(a,b)),3),'wins',sum(y<x for x,y in zip(a,b)),'of 12')
+                  print('MATCH',source,mode,len(first),'bytes across all 28 files plus independent FASTQ comparison')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
