@@ -22,9 +22,9 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"runtime"
-	"strings"
 
 	"github.com/shenwei356/util/byteutil"
 	"github.com/shenwei356/xopen"
@@ -70,8 +70,42 @@ lengths must match. Empty input files are skipped.
 		checkError(err)
 		defer closeOutput(outfh)
 
-		var line, p string
-		var items []string
+		// Write can bypass an empty buffer for large slices. Keep WriteString's
+		// buffering for large headers and unwrapped FASTQ fields so a later
+		// parse error leaves the same output prefix.
+		writeText := func(p []byte) {
+			if len(p) > outfh.Size() {
+				outfh.WriteString(string(p))
+			} else {
+				outfh.Write(p)
+			}
+		}
+
+		writeHeader := func(prefix byte, name []byte) {
+			if len(name)+2 > outfh.Size() {
+				outfh.WriteString(string(prefix) + string(name) + "\n")
+				return
+			}
+			outfh.WriteByte(prefix)
+			outfh.Write(name)
+			outfh.WriteByte('\n')
+		}
+
+		// Reuse the wrapping buffer and keep one write per field.
+		var wrapBuf *bytes.Buffer
+		writeWrapped := func(field []byte, width int) {
+			if width > 0 && len(field) > width {
+				// Wrap large fields separately so a chromosome-sized buffer
+				// isn't retained for the rest of the input.
+				if len(field) > outfh.Size() {
+					field = byteutil.WrapByteSlice(field, width)
+				} else {
+					field, wrapBuf = byteutil.WrapByteSlice2(field, width, wrapBuf)
+				}
+			}
+			outfh.Write(field)
+		}
+
 		var isCommentLine, isFastq bool
 		var scanner *bufio.Scanner
 		var fh *xopen.Reader
@@ -88,15 +122,15 @@ lengths must match. Empty input files are skipped.
 
 			isFastq = false
 			for scanner.Scan() {
-				line = strings.TrimRight(scanner.Text(), "\r\n")
+				line := bytes.TrimRight(scanner.Bytes(), "\r\n")
 
-				if line == "" {
+				if len(line) == 0 {
 					continue
 				}
 				// check comment line
 				isCommentLine = false
-				for _, p = range commentPrefixes {
-					if strings.HasPrefix(line, p) {
+				for _, p := range commentPrefixes {
+					if bytes.HasPrefix(line, []byte(p)) {
 						isCommentLine = true
 						break
 					}
@@ -105,37 +139,34 @@ lengths must match. Empty input files are skipped.
 					continue
 				}
 
-				// Only the first three columns are used; leave extra annotations unsplit.
-				items = strings.SplitN(line, "\t", 4)
-				if len(items) < 2 {
+				// Consume the fields before the next Scan reuses the line buffer.
+				name, fields, ok := bytes.Cut(line, _tab)
+				if !ok {
 					checkError(fmt.Errorf("at least two columns needed: %s", line))
 				}
+				seq, rest, hasQual := bytes.Cut(fields, _tab)
+				qual, _, _ := bytes.Cut(rest, _tab)
 
-				if len(items) >= 3 && (len(items[2]) > 0 || isFastq) { // fastq
-					if len(items[1]) != len(items[2]) {
+				if hasQual && (len(qual) > 0 || isFastq) {
+					if len(seq) != len(qual) {
 						checkError(fmt.Errorf("sequence and quality lengths differ in %s", file))
 					}
 					isFastq = true
-					outfh.WriteString(fmt.Sprintf("@%s\n", items[0]))
+					writeHeader('@', name)
 					if fastqWidth > 0 {
-						outfh.Write(byteutil.WrapByteSlice([]byte(items[1]), fastqWidth))
+						writeWrapped(seq, fastqWidth)
+						outfh.WriteString("\n+\n")
+						writeWrapped(qual, fastqWidth)
 					} else {
-						outfh.WriteString(items[1])
+						writeText(seq)
+						outfh.WriteString("\n+\n")
+						writeText(qual)
 					}
-					outfh.WriteString("\n+\n")
-					if fastqWidth > 0 {
-						outfh.Write(byteutil.WrapByteSlice([]byte(items[2]), fastqWidth))
-					} else {
-						outfh.WriteString(items[2])
-					}
-
-					outfh.WriteString("\n")
 				} else {
-					outfh.WriteString(fmt.Sprintf(">%s\n", items[0]))
-					outfh.Write(byteutil.WrapByteSlice([]byte(items[1]), lineWidth))
-					outfh.WriteString("\n")
+					writeHeader('>', name)
+					writeWrapped(seq, lineWidth)
 				}
-
+				outfh.WriteByte('\n')
 			}
 			checkError(scanner.Err())
 			checkError(fh.Close())
