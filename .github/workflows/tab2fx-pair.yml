@@ -1,0 +1,129 @@
+name: Compare reusing one wrapping buffer per FASTQ record
+on:
+  push:
+    branches: ['verify/tab2fx-record-pair-4e1868a']
+permissions:
+  contents: read
+jobs:
+  allocations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          git worktree add --detach ../previous 93dd51a306991880d74eaf1347cf8f24d86e0649
+          (cd ../previous && go build -mod=readonly -o "$GITHUB_WORKSPACE/direct" ./seqkit)
+          go build -mod=readonly -o paired ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+          python3 - <<'PY'
+          from pathlib import Path
+          probe="""var start, end runtime.MemStats
+              runtime.ReadMemStats(&start)
+              cmd.Execute()
+              runtime.ReadMemStats(&end)
+              println("MEMSTAT", end.TotalAlloc-start.TotalAlloc, end.Mallocs-start.Mallocs, end.NumGC-start.NumGC)"""
+          for base in (Path('../parent'),Path('../previous'),Path('.')):
+              path=base/'seqkit/main.go'
+              s=path.read_text()
+              assert s.count('cmd.Execute()')==1
+              path.write_text(s.replace('cmd.Execute()',probe))
+          PY
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before-mem" ./seqkit)
+          (cd ../previous && go build -mod=readonly -o "$GITHUB_WORKSPACE/direct-mem" ./seqkit)
+          go build -mod=readonly -o paired-mem ./seqkit
+          git diff --stat
+          git diff --exit-code HEAD -- seqkit/cmd
+      - name: Compare long FASTQ pairs at equal widths with independently formatted output
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/fenderglass/Flye/a17624e0fd67d397076117f054fd4d6c20218df1/flye/tests/data/ecoli_500kb_reads.fastq.gz -o flye.fq.gz
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/nanoporetech/medaka/31e396157d6eceb0289879ca499bdb6235eefa75/medaka/test/data/test_reads.fastq -o medaka.fq
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/rrwick/Unicycler/1429301eb24df9162f3c9386e8522f942594ae42/sample_data/long_reads_high_depth.fastq.gz -o unicycler.fq.gz
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/nanoporetech/dorado/645d4e4fa64d8e964f1663a22cacd0b934281178/tests/data/read_correction/reads.fq -o dorado.fq
+          test "$(stat -c %s flye.fq.gz)" = 7315012
+          test "$(stat -c %s medaka.fq)" = 16044995
+          test "$(stat -c %s unicycler.fq.gz)" = 4310281
+          test "$(stat -c %s dorado.fq)" = 900520
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import gzip, itertools, statistics as st, subprocess as sp, time, resource, os
+          from collections import defaultdict
+          versions=['./before','./direct','./paired']
+          def read_data(file):
+              raw=Path(file).read_bytes()
+              if file.endswith('.gz'):raw=gzip.decompress(raw)
+              lines=raw.splitlines()
+              assert len(lines)>0 and len(lines)%4==0,file
+              rows=[]
+              for i in range(0,len(lines),4):
+                  name,s,plus,q=lines[i:i+4]
+                  assert name.startswith(b'@') and plus.startswith(b'+') and len(s)==len(q)>0,file
+                  rows.append((name[1:].split()[0],s,q))
+              return rows
+          datasets={}
+          long=[]
+          for file in ['tests/pcs109_5k.fq','tests/nanopore.fq.gz','flye.fq.gz','medaka.fq','unicycler.fq.gz','dorado.fq']:
+              rows=read_data(file)
+              large=[r for r in rows if len(r[1])>65536]
+              print('FILE',file,'records',len(rows),'bases',sum(len(r[1]) for r in rows),'max',max(len(r[1])for r in rows),'over64k',len(large),'bases',sum(len(r[1])for r in large))
+              if file in ['tests/pcs109_5k.fq','tests/nanopore.fq.gz']or large:datasets[file]=rows
+              long.extend(large)
+          def synth(n):
+              return b'example',(b'ACGT'*(n//4+1))[:n],(b'!@#ABC'*(n//6+1))[:n]
+          if long:
+              repeats=max(1,8_000_000//sum(len(r[1])for r in long))
+              print('REPEAT >64k subset',len(long),'repeats',repeats)
+              datasets['repeated-long-subset']=long*repeats
+          datasets['synthetic-65536']=[synth(65536)]*128
+          datasets['synthetic-65537']=[synth(65537)]*128
+          datasets['synthetic-mixed']=[synth(n)for n in (73,65535,65536,65537,65538,160001,65536,3)]*16
+          datasets['synthetic-single']=[synth(16777217)]
+          orders=list(itertools.permutations(versions))
+          def write(s,w):
+              return b'\n'.join(s[i:i+w]for i in range(0,len(s),w))if w else s
+          def run_case(label,rows,w):
+              tsv=b''.join(b'\t'.join(row)+b'\n'for row in rows)
+              ref=b''.join(b'@'+name+b'\n'+write(seq,w)+b'\n+\n'+write(qual,w)+b'\n'for name,seq,qual in rows)
+              Path('sample.tsv').write_bytes(tsv)
+              args=['tab2fx','-j','1','-o','out.fq','sample.tsv']+(['-w',str(w)]if w else [])
+              mem=defaultdict(list)
+              wall=defaultdict(list)
+              for order in (versions,versions[::-1]):
+                  for exe in order:
+                      p=sp.run([exe+'-mem']+args,stdout=sp.PIPE,stderr=sp.PIPE,check=True)
+                      assert not p.stdout and p.stderr.startswith(b'MEMSTAT') and Path('out.fq').read_bytes()==ref
+                      mem[exe].append(int(p.stderr.split()[1]))
+              for i,order in enumerate([versions]+orders+orders[::-1]):
+                  for exe in order:
+                      t=time.perf_counter_ns()
+                      p=sp.run([exe]+args,stdout=sp.PIPE,stderr=sp.PIPE,check=True)
+                      elapsed=(time.perf_counter_ns()-t)/1e6
+                      assert not p.stdout and not p.stderr and Path('out.fq').read_bytes()==ref
+                      if i:wall[exe].append(elapsed)
+              print('TIMES',label,w,[[round(x,3)for x in wall[v]]for v in versions])
+              print('RESULT',label,'width',w,'MiB allocated',[round(st.median(mem[v])/2**20,3)for v in versions],'ms',[round(st.median(wall[v]),3)for v in versions],'paired vs upstream / previous median savings and wins',[(round(st.median([(1-y/x)*100 for x,y in zip(wall[v],wall[versions[2]])]),2),sum(x>y for x,y in zip(wall[v],wall[versions[2]])))for v in versions[:2]])
+          for label,rows in datasets.items():
+              run_case(label,rows,60)
+              if label in ('tests/pcs109_5k.fq','synthetic-mixed'):run_case(label,rows,0)
+          print('PASS 45 outputs per case including measured, warmups and allocation probes')
+          PY
