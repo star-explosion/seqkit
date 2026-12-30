@@ -1,0 +1,269 @@
+name: Compare direct writes and tab2fx buffer lifetimes
+on:
+  push:
+    branches: ['verify/tab2fx-direct-write-lifetime-4e1868a']
+permissions:
+  contents: read
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          uname -m
+          lscpu | head -40 || true
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o after ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Compare writes above 64 KiB and both late errors before gzip compression
+        run: |
+          set -euo pipefail
+          go list -m github.com/shenwei356/xopen github.com/klauspost/pgzip
+          python3 - <<'PY'
+          import json,subprocess as sp
+          from pathlib import Path
+          dep=Path(sp.check_output(['go','list','-f','{{.Dir}}','github.com/shenwei356/xopen'],text=True).strip())/'xopen.go'
+          code=dep.read_text()
+          old='func (w *gzipWriter) Write(p []byte) (int, error) {'
+          insert=r'''
+              logFile, err := os.OpenFile(os.Getenv("TRACE_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+              if err != nil {panic(err)}
+              if _,err=fmt.Fprintf(logFile,"%d\n",len(p));err!=nil {panic(err)}
+              if _,err=logFile.Write(p);err!=nil {panic(err)}
+              if err=logFile.Close();err!=nil {panic(err)}
+          '''
+          assert code.count(old)==1
+          temp=Path('overlay').resolve()
+          temp.mkdir()
+          import shutil
+          copy=temp/'xopen'
+          shutil.copytree(dep.parent,copy)
+          modified=copy/'xopen.go'
+          assert not modified.samefile(dep)
+          modified.chmod(0o644)
+          modified.write_text(code.replace(old,old+insert))
+          for src,tag in [(Path('../parent'),'before'),(Path('.'),'after')]:
+              mod=temp/(tag+'.mod')
+              mod.write_bytes((src/'go.mod').read_bytes())
+              mod.with_suffix('.sum').write_bytes((src/'go.sum').read_bytes())
+              sp.run(['go','mod','edit','-modfile='+str(mod),'-replace=github.com/shenwei356/xopen='+str(copy)],cwd=src,check=True)
+              selected=sp.check_output(['go','list','-mod=readonly','-modfile='+str(mod),'-f','{{.Dir}}','github.com/shenwei356/xopen'],text=True,cwd=src)
+              assert copy.samefile(selected.strip())
+              sp.run(['go','build','-mod=readonly','-modfile='+str(mod),'-o',str(Path(tag+'-trace').resolve()),'./seqkit'],check=True,cwd=src)
+              sp.run(['git','diff','--exit-code','HEAD','--','seqkit','go.mod','go.sum'],check=True,cwd=src)
+          assert dep.read_text()==code
+          PY
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import collections, gzip, itertools, os, random, subprocess as sp, zlib
+          K=1<<16
+          seen=collections.Counter()
+          lengths=collections.defaultdict(collections.Counter)
+          def wrap(s,w):
+              if w is None or not w or len(s)<=w: return s
+              return b'\n'.join(s[i:i+w] for i in range(0,len(s),w))
+          def execute(exe, payload, w, j, compress=False, trace=False):
+              path=Path('answer.fq.gz')
+              log=Path('io.calls')
+              if compress: path.unlink(missing_ok=True)
+              if trace: log.unlink(missing_ok=True)
+              cmd=['./'+exe+('-trace' if trace else ''),'tab2fx','-j',str(j),'-p','skip:']
+              if w is not None: cmd+=['-w',str(w)]
+              if compress: cmd+=['--out-gzip','-o',str(path)]
+              p=sp.run(cmd+['-'],input=payload,capture_output=True,env={**os.environ,'TRACE_FILE':str(log)},timeout=35)
+              if compress: assert not p.stdout and path.is_file(),(cmd,p.returncode,p.stderr[:80])
+              calls=[]
+              if trace and log.exists():
+                  with log.open('rb')as f:
+                      while line:=f.readline():
+                          n=int(line)
+                          calls.append(f.read(n))
+                          assert len(calls[-1])==n
+              return p.returncode,p.stderr,path.read_bytes() if compress else p.stdout,calls
+          def fixture(w):
+              rng=random.Random(583)
+              rows=[]
+              expected=[]
+              sizes=[K,8,K,K//2+1,K-1,K,K+1,2*K,2*K+1,3*K+9,K,53] if w else [2*K+1,2*K+53,2*K+1,K+10,1,9*K,2*K+1,K,3]
+              for i,n in enumerate(sizes):
+                  name=bytes([97+i])
+                  seq=bytes(rng.choices(b'ACGT',k=n))
+                  q=bytes(rng.choices(b'!#$%&()+0123',k=n))
+                  if w:
+                      rows.append(b'\t'.join([name,seq,q,b'ignored']))
+                      expected.append(b'@'+name+b'\n'+wrap(seq,w)+b'\n+\n'+wrap(q,w)+b'\n')
+                  else:
+                      rows.append(name+b'\t'+seq)
+                      expected.append(b'>'+name+b'\n'+seq+b'\n')
+              return b'\r\n'.join(rows)+b'\r\n',b''.join(expected)
+          for w in (1,0):
+              data,ref=fixture(w)
+              Path(str(w)+'.tsv').write_bytes(data)
+              Path(str(w)+'.ref').write_bytes(ref)
+              errors=[(b'',b''),(b'broken\n',b'at least two columns needed'),(b'x\tTG\t!\n',b'sequence and quality lengths differ')]
+              for suffix,msg in errors:
+                  raw=data+suffix
+                  a,b=[execute(e,raw,w,4) for e in ('before','after')]
+                  assert a==b and ref.startswith(a[2])
+                  if msg:assert a[0]!=0 and msg in a[1]
+                  else:assert a[:3]==(0,b'',ref)
+                  c,d=[execute(e,raw,w,4,True,True)for e in ('before','after')]
+                  assert (c[0],c[1],c[3])==(d[0],d[1],d[3])
+                  calls=c[3]
+                  assert b''.join(calls)==a[2]
+                  direct=[len(p) for p in calls if len(p)>K]
+                  assert direct and direct[0]==(K+2 if w else K+4),direct
+                  if w:assert direct[:2]==[K+2,K+2]
+                  if msg:
+                      assert c[0]!=0 and msg in c[1] and c[:2]==a[:2]
+                  else:
+                      assert c[:2]==d[:2]==(0,b'')
+                      assert gzip.decompress(c[2])==gzip.decompress(d[2])==ref
+                  print('DIRECT width',w,'error',msg or 'none','calls',len(calls),'bytes',len(a[2]),'writes over 64 KiB',direct)
+          print('MATCH direct calls incl both payloads, exit codes, stderr and plain prefixes')
+          PY
+          go build -race -mod=readonly -o checked ./seqkit
+          go version -m checked | grep -F -- '-race=true'
+          go test -race -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Decode both direct-write cases in seven formats with and without the race detector
+        env:
+          GORACE: 'halt_on_error=1 atexit_sleep_ms=0'
+        run: |
+          python -m pip install --only-binary=:all: lz4 zstandard
+          python -u - <<'PY'
+          from pathlib import Path
+          import bz2,gzip,io,lzma,subprocess,sys
+          import lz4.frame, zstandard
+          def zstd_decode(data):
+              with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data),read_across_frames=True) as rd:
+                  return rd.read()
+          modes=[
+              ('plain','.out',[],lambda x:x),
+              ('bgzf','.bgzf',[],gzip.decompress),
+              ('gzip','.gz',['--out-gzip'],gzip.decompress),
+              ('zstd','.zst',[],zstd_decode),
+              ('lz4','.lz4',[],lz4.frame.decompress),
+              ('xz','.xz',[],lzma.decompress),
+              ('bzip2','.bz2',[],bz2.decompress)]
+          for w in [1,0]:
+              ref=Path(str(w)+'.ref').read_bytes()
+              for mode,ext,opts,decode in modes:
+                  dest=Path('result'+ext)
+                  for exe in ('before','after','checked'):
+                      dest.unlink(missing_ok=True)
+                      cmd=['./'+exe,'tab2fx','-w',str(w),'-j','4',*opts,'-o',str(dest),str(w)+'.tsv']
+                      p=subprocess.run(cmd,capture_output=True,timeout=90)
+                      assert p.returncode==0 and not p.stderr and not p.stdout,(cmd,p.returncode,p.stderr[:480])
+                      raw=dest.read_bytes()
+                      if mode in ('bgzf','gzip'):
+                          assert (raw[:4]==b'\x1f\x8b\x08\x04' and raw[12:16]==b'BC\x02\0')==(mode=='bgzf')
+                      data=decode(raw)
+                      assert data==ref,(cmd,len(data),len(ref))
+                  print('MATCH width',w,mode,len(ref),'decoded bytes in parent, candidate and -race')
+          print('MATCH all 42 independent decodes')
+          PY
+
+      - name: Compare allocation and retained wrapping capacity across four reuse policies
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import subprocess as sp, gzip, itertools
+          K=65536
+          policies={'row':'false','64KiB':'len(seq) <= outfh.Size()','1MiB':'len(seq) <= 1 << 20','all':'true'}
+          for name,predicate in policies.items():
+              d=Path('../test-'+name)
+              sp.run(['git','worktree','add','--detach',d,'HEAD'],check=True)
+              p=d/'seqkit/main.go'
+              main=p.read_text()
+              assert main.count('cmd.Execute()')==1
+              main=main.replace('cmd.Execute()',"""var start, end runtime.MemStats
+              runtime.ReadMemStats(&start)
+              cmd.Execute()
+              runtime.ReadMemStats(&end)
+              println("TOTAL_BYTES", end.TotalAlloc-start.TotalAlloc)""")
+              p.write_text(main)
+              q=d/'seqkit/cmd/tab2fx.go'
+              src=q.read_text()
+              assert src.count('reuse := len(seq) <= outfh.Size()')==1 and src.count('checkError(scanner.Err())')==1
+              src=src.replace('reuse := len(seq) <= outfh.Size()', 'reuse := '+predicate)
+              src=src.replace('checkError(scanner.Err())',"""checkError(scanner.Err())
+              if wrapBuf != nil {println("WRAP_CAP", wrapBuf.Cap())} else {println("WRAP_CAP", 0)}""")
+              q.write_text(src)
+              sp.run(['go','build','-mod=readonly','-o',str(Path(name+'-probe').resolve()),'./seqkit'],cwd=d,check=True)
+          print('POLICIES raw sequence length before wrapping:',policies)
+          def synth(lengths):
+              for i,n in enumerate(lengths):
+                  yield b'r%d'%i,(b'ACGT'*(n//4+1))[:n],b'!'*n
+          def rows(f):
+              raw=Path(f).read_bytes()
+              lines=(gzip.decompress(raw) if f.endswith('.gz') else raw).splitlines()
+              assert len(lines)%4==0
+              for i in range(0,len(lines),4):
+                  h,s,p,q=lines[i:i+4]
+                  assert h.startswith(b'@') and p.startswith(b'+') and len(s)==len(q)>0
+                  yield h[1:],s,q
+          def wrap(x):
+              return b'\n'.join(x[i:i+60]for i in range(0,len(x),60))
+          def save(items,f):
+              inp,ref=[],[]
+              for h,s,q in items:
+                  inp.append(b'\t'.join((h,s,q))+b'\n')
+                  ref.append(b'@'+h+b'\n'+wrap(s)+b'\n+\n'+wrap(q)+b'\n')
+              Path(f).write_bytes(b''.join(inp))
+              return b''.join(ref)
+          suffix=save(synth([121]*500),'tail.tsv')
+          for case in ['tests/Illimina1.8.fq.gz','tests/pcs109_5k.fq','64KiB_x96','64KiB+1_x96','1MiB_x8','8MiB_single']:
+              if case.startswith('tests/'):
+                  items=list(rows(case))
+              else:
+                  items=list(synth({'64KiB_x96':[K]*96,'64KiB+1_x96':[K+1]*96,'1MiB_x8':[16*K]*8,'8MiB_single':[128*K]}[case]))
+              ref=save(items,'start.tsv')+suffix
+              print('INPUT',case,len(items),max(len(row[1])for row in items),len(ref))
+              def run(exe):
+                  return sp.run([exe,'tab2fx','-j','1','-w','60','start.tsv','tail.tsv'],check=True,capture_output=True,timeout=40)
+              for exe in ['./before','./after']:
+                  p=run(exe)
+                  assert p.stdout==ref and not p.stderr
+              for tag in policies:
+                  alloc=[]
+                  caps=[]
+                  for _ in range(3):
+                      p=run('./'+tag+'-probe')
+                      assert p.stdout==ref
+                      lines=p.stderr.splitlines()
+                      assert [l.split()[0] for l in lines]==[b'WRAP_CAP',b'WRAP_CAP',b'TOTAL_BYTES'],lines
+                      caps.append(tuple(int(l.split()[1]) for l in lines[:2]))
+                      alloc.append(int(lines[2].split()[1]))
+                  assert len(set(caps))==1
+                  if tag=='row':assert caps[0]==(0,0)
+                  if tag=='64KiB' and case in ('64KiB+1_x96','1MiB_x8','8MiB_single'):assert caps[0]==(0,123)
+                  if tag=='all' and case=='8MiB_single':assert min(caps[0])>8*1024*1024
+                  print('POLICY',case,tag,'total_alloc_median_B',median(alloc),'wrap_capacity_B_after_each_file',*caps[0])
+          print('MATCH all 84 reference comparisons, capacity recorded at file boundaries, not RSS')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+          git -C ../parent diff --exit-code HEAD -- seqkit go.mod go.sum
