@@ -1,0 +1,158 @@
+name: Compare direct wrapping with paired buffers on FASTA and FASTQ
+on:
+  push:
+    branches: ['verify/tab2fx-buffered-lines-4e1868a']
+permissions:
+  contents: read
+jobs:
+  convert:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ac980c7d3f7580d1cddbb2238eb6ee514d0d7bf2
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify three revisions and run upstream tests
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = ac980c7d3f7580d1cddbb2238eb6ee514d0d7bf2
+          test "$(git rev-parse HEAD^)" = 4e1868a1b251d5c19f15cd5ffed8c2b966b54083
+          test "$(git rev-parse HEAD^^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          test "$(git diff --name-only HEAD^ HEAD)" = seqkit/cmd/tab2fx.go
+          go version
+          lscpu | grep -E 'Model name|Architecture'
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../upstream HEAD^^
+          git worktree add --detach ../paired HEAD^
+          (cd ../upstream && go build -mod=readonly -o "$GITHUB_WORKSPACE/upstream" ./seqkit)
+          (cd ../paired && go build -mod=readonly -o "$GITHUB_WORKSPACE/paired" ./seqkit)
+          go build -mod=readonly -o stream ./seqkit
+          go test -count=1 -mod=readonly ./...
+          git diff --exit-code -- seqkit go.mod go.sum
+
+      - name: Check real files and paired write thresholds, measure time and allocations separately
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import subprocess as sp, itertools, time, gzip, json, os, re
+          versions=['upstream','paired','stream']
+          for i,v in enumerate(versions):
+              root=[Path('../upstream'),Path('../paired'),Path('.')][i]
+              path=root/'seqkit/main.go'
+              m=path.read_text()
+              assert m.count('cmd.Execute()')==1
+              file=Path('probe.go').resolve()
+              file.write_text(m.replace('cmd.Execute()',"""var a,b runtime.MemStats
+              runtime.ReadMemStats(&a)
+              cmd.Execute()
+              runtime.ReadMemStats(&b)
+              println("BYTES",b.TotalAlloc-a.TotalAlloc,b.Mallocs-a.Mallocs)"""))
+              overlay=Path('overlay.json').resolve()
+              overlay.write_text(json.dumps({'Replace':{str(path.resolve()):str(file)}}))
+              sp.run(['go','build','-mod=readonly','-overlay',str(overlay),'-o',str(Path(v+'-probe').resolve()),'./seqkit'],cwd=root,check=True)
+          K=65536
+          rng=[0,1,2,8,126,K//2,K-7,K-2,K-1,K,K+1]
+          def wrap(s,w):
+              if not w or len(s)<=w:return s
+              if w==1:
+                  a=bytearray(b'\n'*(len(s)*2-1))
+                  a[::2]=s
+                  return bytes(a)
+              return b'\n'.join(s[k:k+w] for k in range(0,len(s),w))
+          def record(h,s,q,w):
+              if not q:return b'>'+h+b'\n'+wrap(s,60 if w is None else w)+b'\n'
+              return b'@'+h+b'\n'+wrap(s,w)+b'\n+\n'+wrap(q,w)+b'\n'
+          def row(n):
+              return (b'ACGTT'*(n//5+1))[:n],(b'!7:ABC'*(n//6+1))[:n]
+          p=Path('input.tsv')
+          out=Path('actual.out')
+          checks=0
+          for width in [1,3,60,65535,65536,65537]:
+              parts=[]
+              expected=[]
+              for b in rng:
+                  for delta in [-1,0,1]:
+                      size=(2*K-b if b<K else K)+delta
+                      n=size*width//(width+1)
+                      if n+(n-1)//width<size:n+=1
+                      s,q=row(n)
+                      header=b'h'*((b-2)%K)
+                      parts.append(header+b'\t'+s+b'\t'+q+b'\n')
+                      expected.append(record(header,s,q,width))
+              expected=b''.join(expected)
+              for suffix in [b'',b'bad\n',b'name\tAAA\t!\n']:
+                  p.write_bytes(b''.join(parts)+suffix)
+                  first=None
+                  for v in versions:
+                      a=sp.run(['./'+v,'tab2fx','-j','1','-w',str(width),str(p)],capture_output=True,timeout=45)
+                      val=(a.returncode,a.stdout,a.stderr)
+                      if first is None:first=val
+                      assert first==val,(v,width,suffix,a.returncode,len(a.stdout))
+                      if suffix:assert a.returncode!=0 and expected.startswith(a.stdout)
+                      else:assert (0,expected,b'')==val
+                      checks+=1
+              print('BOUNDARY',width,len(expected),'bytes')
+          print('EQUAL plain late error and complete output',checks)
+          def compare(label,rows,width,inp=None,rounds=12):
+              if inp is None:inp=b''.join(b'\t'.join((h,s,q))+b'\n'for h,s,q in rows)
+              p.write_bytes(inp)
+              expected=b''.join(record(*r,width)for r in rows)
+              argv=['tab2fx','-j','4',str(p),'-o',str(out)]
+              if width is not None:argv+=['-w',str(width)]
+              print('INPUT',label,width,len(rows),max(len(r[1])for r in rows),sum(len(r[1])>K for r in rows),len(inp),len(expected))
+              alloc=[]
+              for v in versions:
+                  counts=[]
+                  for _ in range(3):
+                      out.unlink(missing_ok=True)
+                      r=sp.run(['./'+v+'-probe',*argv],capture_output=True,check=True)
+                      assert not r.stdout and out.read_bytes()==expected
+                      assert r.stderr.split()[0]==b'BYTES',r.stderr
+                      counts.append(list(map(int,r.stderr.split()[1:])))
+                  alloc.append(list(map(median,zip(*counts))))
+              print('ALLOC',label,width,alloc)
+              samples=[[]for v in versions]
+              orders=list(itertools.permutations(range(3)))
+              for k in range(-2,rounds):
+                  for i in orders[k%6]:
+                      out.unlink(missing_ok=True)
+                      t=time.perf_counter_ns()
+                      r=sp.run(['./'+versions[i],*argv],capture_output=True,timeout=60)
+                      ms=(time.perf_counter_ns()-t)/1e6
+                      assert not r.returncode and not r.stderr and not r.stdout and out.read_bytes()==expected,(label,width,i,k)
+                      if k>=0:samples[i].append(ms)
+              pct=[round(median([100*(1-b/a) for a,b in zip(samples[i],samples[j])]),2) for i,j in [(0,1),(0,2),(1,2)]]
+              wins=[sum(a>b for a,b in zip(samples[i],samples[j]))for i,j in [(0,1),(0,2),(1,2)]]
+              print('RESULT',label,width,[round(median(x),3)for x in samples],pct,wins,rounds)
+              print('RAW',label,width,samples)
+          for name,source,widths in [('hairpin','tests/hairpin.fa',[None,0,1]),('sirv','tests/SIRV_150601a.fasta',[None]),('illumina','tests/Illimina1.8.fq.gz',[None,60]),('pcs','tests/pcs109_5k.fq',[None,60,1]),('nanopore','tests/nanopore.fq.gz',[60])]:
+              inp=sp.check_output(['./upstream','fx2tab','-l',source])
+              rows=[]
+              for line in inp.splitlines():
+                  h,s,q,n=line.split(b'\t')
+                  assert len(s)==int(n)and (not q or len(q)==len(s))
+                  rows.append((h,s,q))
+              for width in widths:compare(name,rows,width,inp)
+          for n in [K-1,K,K+1,K+256,2*K+1,8*K]:
+              s,q=row(n)
+              rows=[(b'synthetic%d'%i,s,q)for i in range(96*K//n)]
+              compare('synthetic'+str(n),rows,60)
+          print('PASS all timed and allocated output checks')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
