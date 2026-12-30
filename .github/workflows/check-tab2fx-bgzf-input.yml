@@ -1,0 +1,144 @@
+name: Check tab2fx with default compressed tables from fx2tab
+on:
+  push:
+    branches: ['verify/tab2fx-bgzf-input-005288f']
+permissions:
+  contents: read
+jobs:
+  compressed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 005288f221ad7dda7a14fbf8afe085e556fef955
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          test "$(git rev-parse HEAD)" = 005288f221ad7dda7a14fbf8afe085e556fef955
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Run the Go suite and confirm the regression cases on the parent
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 ./...
+          cp seqkit/cmd/tab2fx_test.go ../parent/seqkit/cmd/tab2fx_test.go
+          (cd ../parent && go test -mod=readonly -count=1 ./seqkit/cmd -run '^TestTab2fx')
+          git diff --exit-code HEAD -- seqkit tests go.mod go.sum
+      - name: Compare BGZF input using one and four threads on short and long reads
+        run: |
+          set -euo pipefail
+          python3 -V
+          python3 -u - <<'PY'
+          import gzip, json, os, resource, statistics as st, subprocess as sp, time, zlib
+          from pathlib import Path
+          os.environ.pop('SEQKIT_THREADS',None)
+          versions=['./before','./direct']
+          root=Path('measure-bgzf')
+          root.mkdir()
+
+          def decode(raw):
+              i=0
+              chunks=[]
+              while i<len(raw):
+                  assert raw[i:i+4]==b'\x1f\x8b\x08\x04' and raw[i+12:i+16]==b'BC\x02\x00'
+                  size=int.from_bytes(raw[i+16:i+18],'little')+1
+                  assert 18<=size<=65536 and i+size<=len(raw)
+                  chunks.append(zlib.decompress(raw[i:i+size],wbits=31))
+                  i+=size
+              assert len(chunks)>4 and i==len(raw)
+              return b''.join(chunks),len(chunks)
+
+          def wrap(field,width):
+              return b'\n'.join(field[i:i+width] for i in range(0,len(field),width)) if width else field
+
+          def cpu():
+              usage=resource.getrusage(resource.RUSAGE_CHILDREN)
+              return (usage.ru_utime+usage.ru_stime)*1000
+
+          synthetic=root/'boundaries.fq'
+          with synthetic.open('wb') as f:
+              for i,n in enumerate([65535,65536,65537,131073,160000,262147]):
+                  h=b'@r%d '%i+b'x'*(150000 if i==4 else 5)
+                  f.write(h+b'\n'+(b'ACGT'*(n//4+1))[:n]+b'\n+\n'+b'!'*n+b'\n')
+
+          count=0
+          for source,num in [(Path('tests/hairpin.fa'),28645),(Path('tests/Illimina1.8.fq.gz'),10000),(Path('tests/pcs109_5k.fq'),5000),(synthetic,6)]:
+              raw=source.read_bytes()
+              if source.suffix=='.gz':raw=gzip.decompress(raw)
+              lines=raw.splitlines()
+              records=[]
+              fasta=lines[0].startswith(b'>')
+              if fasta:
+                  for line in lines:
+                      if line.startswith(b'>'):records.append([line[1:],b'',b''])
+                      else:records[-1][1]+=line
+              else:
+                  assert len(lines)%4==0
+                  for i in range(0,len(lines),4):
+                      name,seq,sep,q=lines[i:i+4]
+                      assert name.startswith(b'@') and sep.startswith(b'+') and len(seq)==len(q)>0
+                      records.append((name[1:],seq,q))
+              assert len(records)==num
+              table=b''.join(b'\t'.join((name,seq,q,str(len(seq)).encode()))+b'\n' for name,seq,q in records)
+              inp=root/(source.name+'.tsv.gz')
+              sp.run(['./before','fx2tab','-l','-j','4',str(source),'-o',str(inp)],check=True)
+              original,blocks=decode(inp.read_bytes())
+              assert original==table
+              print('SOURCE',source,len(records),len(table),inp.stat().st_size,'BGZF blocks',blocks,'max sequence',max(len(s)for _,s,_ in records))
+              for threads in (1,4):
+                  for mode in ['plain','bgzf']+(['wrap60'] if source.name in ('pcs109_5k.fq','boundaries.fq') else []):
+                      width=60 if fasta or mode=='wrap60' else 0
+                      expected=b''.join(b'>'+h+b'\n'+wrap(s,width)+b'\n' if fasta else b'@'+h+b'\n'+wrap(s,width)+b'\n+\n'+wrap(q,width)+b'\n' for h,s,q in records)
+                      dst=root/('output.gz' if mode=='bgzf' else 'output.txt')
+                      args=['tab2fx','-j',str(threads)]+(['-w','60'] if mode=='wrap60' else [])+[str(inp),'-o',str(dst)]
+                      print('COMMAND',source.name,mode,' '.join(args))
+                      wall=[[],[]]
+                      spent=[[],[]]
+                      canonical=None
+                      for n in (range(-2,12) if source!=synthetic else [-2,-1]):
+                          for k in ([0,1] if n%2==0 else [1,0]):
+                              assert not dst.exists()
+                              c=cpu()
+                              t=time.perf_counter_ns()
+                              p=sp.run([versions[k],*args],capture_output=True,timeout=45)
+                              ms=(time.perf_counter_ns()-t)/1e6
+                              cost=cpu()-c
+                              assert p.returncode==0 and not p.stderr and not p.stdout,(p.returncode,p.stderr[:180])
+                              data=dst.read_bytes()
+                              dst.unlink()
+                              if canonical is None:canonical=data
+                              assert data==canonical,(source,mode,threads,k,n)
+                              if mode=='bgzf':data=decode(data)[0]
+                              assert data==expected,(source,mode,threads,k,n,len(data),len(expected))
+                              count+=1
+                              if n>=0:
+                                  wall[k].append(ms)
+                                  spent[k].append(cost)
+                      if source!=synthetic:
+                          for metric,(a,b) in [('wall',wall),('cpu',spent)]:
+                              assert len(a)==len(b)==12 and min(a+b)>0
+                              print('RAW',source.name,threads,mode,metric,json.dumps([a,b]))
+                              print('MEDIAN',source.name,threads,mode,metric,round(st.median(a),3),round(st.median(b),3),'paired savings %',round(st.median(100*(1-y/x)for x,y in zip(a,b)),3),'wins',sum(y<x for x,y in zip(a,b)))
+                      else:print('LONG',threads,mode,'matched',len(expected))
+          assert count==14*28+6*4
+          print('MATCH',count,'outputs with byte equality and independent reference checks')
+          PY
+          git diff --exit-code HEAD -- seqkit tests go.mod go.sum
