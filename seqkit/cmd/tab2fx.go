@@ -91,7 +91,6 @@ lengths must match. Empty input files are skipped.
 			outfh.WriteByte('\n')
 		}
 
-		var wrapBuf *bytes.Buffer
 		var isCommentLine, isFastq bool
 		var scanner *bufio.Scanner
 		var fh *xopen.Reader
@@ -133,16 +132,22 @@ lengths must match. Empty input files are skipped.
 				seq, rest, hasQual := bytes.Cut(fields, _tab)
 				qual, _, _ := bytes.Cut(rest, _tab)
 
-				// Sequence and quality have the same length, so one buffer can
-				// wrap both. Keep only small buffers for subsequent records.
+				// Wrap into the writer unless a single Write would bypass its
+				// buffer. Keep those direct writes intact even on a later error.
 				var rowBuf *bytes.Buffer
-				reuse := len(seq) <= outfh.Size()
-				if reuse {
-					rowBuf = wrapBuf
-				}
 				writeWrapped := func(field []byte, width int) {
 					if width > 0 && len(field) > width {
-						field, rowBuf = byteutil.WrapByteSlice2(field, width, rowBuf)
+						wrapped := int64(len(field)) + int64((len(field)-1)/width)
+						size := int64(outfh.Size())
+						if wrapped > size && (outfh.Buffered() == 0 || wrapped > size+int64(outfh.Available())) {
+							field, rowBuf = byteutil.WrapByteSlice2(field, width, rowBuf)
+						} else {
+							for len(field) > width {
+								outfh.Write(field[:width])
+								outfh.WriteByte('\n')
+								field = field[width:]
+							}
+						}
 					}
 					outfh.Write(field)
 				}
@@ -165,9 +170,6 @@ lengths must match. Empty input files are skipped.
 				} else {
 					writeHeader('>', name)
 					writeWrapped(seq, lineWidth)
-				}
-				if reuse {
-					wrapBuf = rowBuf
 				}
 				outfh.WriteByte('\n')
 			}
