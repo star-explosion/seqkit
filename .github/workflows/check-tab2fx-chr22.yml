@@ -1,0 +1,176 @@
+name: Check single-row hg38 chr22 conversion, memory, BGZF and error prefixes
+on:
+  push:
+    branches: ['verify/tab2fx-chr22-005288f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/seqkit'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 005288f221ad7dda7a14fbf8afe085e556fef955
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the diff and run the Go tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 005288f221ad7dda7a14fbf8afe085e556fef955
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          go version
+          lscpu | grep -E 'Model name|Architecture'
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o after ./seqkit
+          go test -count=1 -mod=readonly ./...
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+      - name: Prepare one full chr22 row and test scanner limits and output prefixes
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import os,subprocess as sp,time,statistics as stats
+          source=Path("hg38.chr22.fasta")
+          with source.open("rb")as f:
+              name=f.readline().rstrip(b"\r\n")
+              seq=b"".join(l.rstrip(b"\r\n")for l in f)
+          assert name.startswith(b">") and len(seq)==50818468 and b">"not in seq
+          tsv=Path("input.tsv")
+          producer=["fx2tab","-l","-g",str(source)]
+          with tsv.open("wb")as f:
+              sp.run(["./before",*producer],stdout=f,check=True)
+          with open("after.tsv","wb")as f:
+              sp.run(["./after",*producer],stdout=f,check=True)
+          sp.run(["cmp","input.tsv","after.tsv"],check=True)
+          raw=tsv.read_bytes()
+          assert raw.count(b"\n")==1 and raw.endswith(b"\n")
+          fields=raw[:-1].split(b"\t")
+          assert len(fields)==5 and fields[:3]==[name[1:],seq,b""] and int(fields[3])==len(seq)
+          print("SOURCE",name,len(seq),"TSV",len(raw), "field lengths",list(map(len,fields)))
+          def output(path,width):
+              with open(path,"wb")as f:
+                  f.write(name+b"\n")
+                  for i in range(0,len(seq),width or len(seq)):
+                      f.write(seq[i:i+(width or len(seq))]+b"\n")
+          output("wrapped.fa",60)
+          output("unwrapped.fa",0)
+          for label,end in [("lf",b"\n"),("crlf",b"\r\n"),("eof",b"")]:
+              Path(label+".tsv").write_bytes(raw[:-1]+end)
+          del fields,seq,raw
+          bins=["before","after"]
+          def cli(binary,args,src):
+              with open("actual.fa","wb")as f:
+                  return sp.run(["./"+binary,"tab2fx",*args,src],stdout=f,stderr=sp.PIPE,timeout=50)
+          def compare(path="wrapped.fa"):
+              sp.run(["cmp",path,"actual.fa"],check=True)
+          for label in ["lf","crlf","eof"]:
+              path=label+".tsv"
+              size=Path(path).stat().st_size
+              for cap in (size-1,size,size+1):
+                  result=[]
+                  for binary in bins:
+                      proc=cli(binary,["-b",str(cap)],path)
+                      result.append((proc.returncode,proc.stderr,Path("actual.fa").stat().st_size))
+                      if proc.returncode==0:compare()
+                      else:assert b"token too long" in proc.stderr and result[-1][2]==0,proc.stderr[-180:]
+                  assert result[0]==result[1]
+                  assert (result[0][0]==0)==(cap>=size+(label=="eof"))
+                  print("LIMIT",label,cap-size,"exit",result[0][0],"bytes",result[0][2])
+
+          # Check output left behind when a bad row follows a chromosome-sized row.
+          for label,tail in [('short',b'bad\n'),('quality',b'tail\tAC\t!\n'),('scanner',b'x'*(tsv.stat().st_size+100)+b'\n')]:
+              Path("tail.tsv").write_bytes(tail)
+              for width,expected in [(60,"wrapped.fa"),(0,"unwrapped.fa")]:
+                  checks=[]
+                  for binary in bins:
+                      proc=cli(binary,["-j","4","-w",str(width),"-b",str(tsv.stat().st_size+1),"input.tsv"],"tail.tsv")
+                      size=Path('actual.fa').stat().st_size
+                      assert proc.returncode!=0 and proc.stderr and 50000000<size<=Path(expected).stat().st_size
+                      assert { 'short':b'at least two columns', 'quality':b'sequence and quality lengths differ', 'scanner':b'token too long' }[label] in proc.stderr
+                      checks.append((proc.returncode,proc.stderr,size))
+                      sp.run(['cmp','-n',str(size),expected,'actual.fa'],check=True)
+                      if binary=='before':os.replace('actual.fa','prefix.fa')
+                      else:compare('prefix.fa')
+                  assert checks[0]==checks[1]
+                  print('PREFIX',label,width,checks[0][0],checks[0][2],Path(expected).stat().st_size)
+          sp.run(['./before','fx2tab','-j','4','-l','-g','-o','input.tsv.gz',str(source)], check=True)
+          PY
+      - name: Compare full tab2fx commands in fresh processes
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import os,time,subprocess,json,zlib
+          def check_blocks(path,expected):
+              n=0
+              with open(path,'rb') as src,open(expected,'rb')as ref:
+                  while header:=src.read(18):
+                      assert len(header)==18 and header[:4]==b'\x1f\x8b\x08\x04' and header[12:16]==b'BC\x02\x00'
+                      size=int.from_bytes(header[16:18],'little')+1
+                      assert 18<=size<=65536
+                      block=header+src.read(size-18)
+                      assert len(block)==size
+                      seq=zlib.decompress(block,31)
+                      assert ref.read(len(seq))==seq
+                      n+=1
+                  assert ref.read(1)==b'' and n>1
+              return n
+          print('BGZF input',check_blocks('input.tsv.gz','input.tsv'),'blocks',Path('input.tsv.gz').stat().st_size,'bytes')
+          print('ORDER parent candidate, wall_ms cpu_ms peak_rss_KiB via wait4, times exclude producer and checking')
+          count=0
+          for mode,src,width,compressed in [('plain','input.tsv',60,False),('nowrap','input.tsv',0,False),('read-bgzf','input.tsv.gz',60,False),('both-bgzf','input.tsv.gz',60,True)]:
+              times=[[],[]]
+              expected='wrapped.fa'if width else 'unwrapped.fa'
+              suffix='.fa.gz' if compressed else '.fa'
+              canonical=Path(mode+'-ref'+suffix)
+              for i in range(-2,12):
+                  for k in (i%2,1-i%2):
+                      dst=Path(mode+'-out'+suffix)
+                      cmd=[['./before','./after'][k],'tab2fx','-b','1G','-j','4','-w',str(width),'-o',str(dst),src]
+                      start=time.perf_counter_ns()
+                      pid=os.posix_spawn(cmd[0],cmd,os.environ)
+                      wpid,status,usage=os.wait4(pid,0)
+                      wall=(time.perf_counter_ns()-start)/1e6
+                      assert wpid==pid and os.waitstatus_to_exitcode(status)==0
+                      cpu=1000*(usage.ru_utime+usage.ru_stime)
+                      assert wall>0 and cpu>0 and usage.ru_maxrss>0
+                      if compressed:
+                          blocks=check_blocks(dst,expected)
+                      else:
+                          subprocess.run(['cmp',expected,str(dst)],check=True)
+                          blocks=0
+                      if i==-2 and k==0:
+                          print('OUTPUT',mode,dst.stat().st_size,blocks)
+                          dst.rename(canonical)
+                      else:
+                          subprocess.run(['cmp',str(canonical),str(dst)],check=True)
+                      if i>=0:times[k].append([wall,cpu,usage.ru_maxrss])
+                      count+=1
+              print('RAW',mode,json.dumps(times))
+              for j,field in enumerate(('wall_ms','cpu_ms','rss_KiB')):
+                  a,b=([r[j] for r in rows] for rows in times)
+                  assert len(a)==len(b)==12
+                  saving=[100*(1-y/x)for x,y in zip(a,b)]
+                  print('RESULT',mode,field,round(median(a),3),round(median(b),3),'paired_pct',round(median(saving),3),'wins',sum(x>0 for x in saving))
+          assert count==112
+          print('PASS outputs',count,'all byte-identical, all BGZF blocks decoded and checked')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
