@@ -1,0 +1,144 @@
+name: Check tab2fx output after late input errors with BGZF and gzip
+on:
+  push:
+    branches: ['verify/tab2fx-compressed-prefix-005288f']
+permissions:
+  contents: read
+jobs:
+  compressed:
+    if: github.repository == 'star-explosion/seqkit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 005288f221ad7dda7a14fbf8afe085e556fef955
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify and build both revisions
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          test "$(git rev-parse HEAD)" = 005288f221ad7dda7a14fbf8afe085e556fef955
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          go version
+          lscpu | grep 'Model name'
+          gofmt -d seqkit/cmd/tab2fx{,_test}.go
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o direct ./seqkit
+          go test -mod=readonly ./seqkit/cmd -count=1 -run '^TestTab2fx'
+      - name: Compare successful files and available member data on unmodified binaries
+        run: |
+          set -euo pipefail
+          python3 -Bu - <<'PY'
+          from pathlib import Path
+          import subprocess as sp
+          import gzip, zlib, itertools, collections, random
+          def check_bytes(blob, plain, bgzf, full):
+              # Decode every available member, including whatever is available in a partial one.
+              offset=total=complete=0
+              while offset<len(blob):
+                  if bgzf and len(blob)-offset>=18:
+                      assert blob[offset+12:offset+16]==b'BC\x02\x00'
+                      n=int.from_bytes(blob[offset+16:offset+18],'little')+1
+                      assert 26<=n<=65536
+                  else:
+                      n=len(blob)-offset
+                  x=zlib.decompressobj(wbits=31)
+                  piece=blob[offset:offset+n]
+                  value=x.decompress(piece)
+                  assert plain.startswith(value,total)
+                  total+=len(value)
+                  if not x.eof:
+                      assert not full and offset+n>=len(blob)
+                      return complete,total,True
+                  if bgzf:assert not x.unused_data
+                  offset+=len(piece)-len(x.unused_data)
+                  complete+=1
+              if full:
+                  assert total==len(plain) and complete and gzip.decompress(blob)==plain
+              return complete,total,False
+          def run(exe,mode,j,width,body):
+              out=Path('produced.'+('fq' if mode=='plain' else 'fq.gz'))
+              # Only this job creates these two files, and all invocations run serially.
+              out.write_bytes(b'')
+              args=['./'+exe,'tab2fx','-j',str(j),'-b','1M','-o',str(out)]
+              if width:args.extend(['-w',str(width)])
+              if mode=='gzip':args.append('--out-gzip')
+              p=sp.run(args+['-'],input=body,capture_output=True,timeout=30)
+              assert not p.stdout
+              return p.returncode,p.stderr,out.read_bytes()
+          def render(rows,width):
+              def wrap(x):return b'\n'.join(x[i:i+width]for i in range(0,len(x),width))if width else x
+              return b''.join(b'@'+name+b'\n'+wrap(seq)+b'\n+\n'+wrap(qual)+b'\n' for name,seq,qual in rows)
+          raw=sp.check_output(['./before','fx2tab','-l','tests/pcs109_5k.fq'])
+          rows=[line.split(b'\t',3)[:3]for line in raw.splitlines()]
+          assert len(rows)==5000 and all(len(r)==3 and len(r[1])==len(r[2]) and r[2] and not r[0].startswith((b'//',b'#')) for r in rows)
+          assert max(map(len,raw.splitlines()))<1<<20
+          print('SOURCE',len(raw),len(rows),max(len(r[1]) for r in rows))
+          # Also exercise the direct-write path with synthetic long, opaque tokens.
+          def textfield(n,key):
+              r=random.Random(key)
+              return bytes(r.choices(b'0123456789!$%&()+,-.:;=?[]^_~',k=n))
+          big=[(b'row-'+str(i).encode()+b'-'+textfield(h,100+i),textfield(n,200+i),textfield(n,300+i))for i,(h,n)in enumerate([(0,17),(1,65536),(150000,160000),(17,131125),(1,350003)])]
+          bad=[('columns',b'bad\n',b'at least two columns'),('quality',b'bad\t123\t!!\n',b'lengths differ'),('limit',b'bad\t'+b'7'*(1<<20)+b'\n',b'token too long')]
+          counts=collections.Counter()
+          for data,table,source in [('sample',raw,rows),('long',b''.join(b'\t'.join(r)+b'\n'for r in big),big)]:
+              assert table.endswith(b'\n')
+              for width in [0,80]:
+                  expected=render(source,width)
+                  for mode,j in [('plain',1),('bgzf',1),('bgzf',4),('gzip',1),('gzip',4)]:
+                      valid=[run(exe,mode,j,width,table)for exe in ('before','direct')]
+                      assert valid[0][:2]==valid[1][:2]==(0,b''),(data,mode,j,width,[a[:2]for a in valid])
+                      assert valid[0][2]==valid[1][2]
+                      ref=valid[0][2]
+                      if mode=='plain':assert ref==expected
+                      else:
+                          assert (ref[12:16]==b'BC\x02\x00')==(mode=='bgzf')
+                          check_bytes(ref,expected,mode=='bgzf',True)
+                      counts['valid_pairs']+=1
+                      sizes=[set(),set()]
+                      ends=[]
+                      changed=short=0
+                      repetitions=1 if mode=='plain'else (2 if data=='sample'else 4)
+                      for (reason,tail,msg),trial in itertools.product(bad,range(repetitions)):
+                          order=('before','direct')if trial%2==0 else ('direct','before')
+                          a={exe:run(exe,mode,j,width,table+tail)for exe in order}
+                          left,right=a['before'],a['direct']
+                          assert left[:2]==right[:2] and left[0]==1 and msg in left[1],(data,mode,j,width,reason,left[:2],right[:2])
+                          counts['invalid_pairs']+=1
+                          diff=left[2]!=right[2]
+                          if mode=='plain':assert not diff
+                          changed+=diff
+                          counts[mode+'_different_pairs']+=diff
+                          for idx,item in enumerate([left,right]):
+                              x=item[2]
+                              assert ref.startswith(x),(data,mode,j,width,reason,idx,len(ref),len(x))
+                              sizes[idx].add(len(x))
+                              if mode=='plain':
+                                  counts['plain_prefixes']+=1
+                                  continue
+                              assert len(x)<len(ref)
+                              n,e,trunc=check_bytes(x,expected,mode=='bgzf',False)
+                              ends.append(e)
+                              counts['partial_files']+=1
+                              counts[mode+'_whole_members']+=n
+                              counts[mode+'_partial_tail']+=trunc
+                              counts[mode+'_empty']+=not x
+                              short+=e<len(expected)
+                      print('PREFIX',data,width,mode,j,'pairs',3*repetitions,'diff',changed,'sizes',[(len(z),min(z),max(z))for z in sizes],'decoded',min(ends or [0]),max(ends or [0]),'incomplete payloads',short)
+          print('SUMMARY',dict(counts))
+          assert counts['valid_pairs']==20 and counts['invalid_pairs']==156 and counts['partial_files']==288 and counts['plain_prefixes']==24
+          assert counts['bgzf_whole_members']>0
+          print('PASS valid byte equality, matching exit and stderr, every partial byte and decoded member agrees with the corresponding successful prefix')
+          PY
+          git diff --exit-code HEAD -- seqkit tests go.mod go.sum
