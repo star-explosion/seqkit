@@ -1,0 +1,131 @@
+name: Compare tab2fx with its parent on plain and mixed-file inputs
+on:
+  push:
+    branches: ['verify/tab2fx-mixed-files-005288f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/seqkit'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 005288f221ad7dda7a14fbf8afe085e556fef955
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the diff and run the Go tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 005288f221ad7dda7a14fbf8afe085e556fef955
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          go version
+          lscpu | grep -E 'Model name|Architecture'
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o after ./seqkit
+          go test -count=1 -mod=readonly ./...
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+      - name: Check boundaries between files and compare complete outputs
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import subprocess as sp, time, json
+          versions=['before','after']
+          for v,root in zip(versions,[Path('../parent'),Path('.')]):
+              path=root/'seqkit/main.go'
+              m=path.read_text()
+              assert m.count('cmd.Execute()')==1
+              file=Path('probe.go').resolve()
+              file.write_text(m.replace('cmd.Execute()',"""var a,b runtime.MemStats
+              runtime.ReadMemStats(&a)
+              cmd.Execute()
+              runtime.ReadMemStats(&b)
+              println("BYTES",b.TotalAlloc-a.TotalAlloc,b.Mallocs-a.Mallocs)"""))
+              overlay=Path('overlay.json').resolve()
+              overlay.write_text(json.dumps({'Replace':{str(path.resolve()):str(file)}}))
+              sp.run(['go','build','-mod=readonly','-overlay',str(overlay),'-o',str(Path(v+'-probe').resolve()),'./seqkit'],cwd=root,check=True)
+          # An empty quality column following a FASTQ row belongs to FASTA in a new file.
+          # Within one file the same pair must fail. The header bytes need not be UTF-8.
+          a=b'%%ignore\r\nread\xff\tGT\t!!\tx\r\n'
+          b=b'#kept\tAC\t\t' + b'Z'*70001
+          for name,content in [('first',a),('empty',b''),('second',b),('both',a+b)]:
+              Path(name+'.tsv').write_bytes(content)
+          for v in versions:
+              cmd=['./'+v,'tab2fx','-p','%%','-b','256K']
+              r=sp.run([*cmd,'first.tsv','empty.tsv','second.tsv'],capture_output=True,timeout=20)
+              assert (r.returncode,r.stdout,r.stderr)==(0,b'@read\xff\nGT\n+\n!!\n>#kept\nAC\n',b''),r
+              r=sp.run([*cmd,'both.tsv'],capture_output=True,timeout=20)
+              assert r.returncode and b'sequence and quality lengths differ' in r.stderr,r
+              if v=='before':failure=(r.returncode,r.stdout,r.stderr)
+              else:assert failure==(r.returncode,r.stdout,r.stderr)
+          print('MATCH 3 files with custom comment, non-UTF8, CRLF, 70k annotation, no final LF, and a single-file negative control')
+          fixtures={}
+          for label,source in [('hairpin','hairpin.fa'),('sirv','SIRV_150601a.fasta'),('illumina','Illimina1.8.fq.gz'),('pcs','pcs109_5k.fq')]:
+              data=sp.check_output(['./before','fx2tab','-l','tests/'+source])
+              records=[]
+              for line in data.splitlines():
+                  h,s,q,n=line.split(b'\t')
+                  assert len(s)==int(n) and (not q or len(q)==len(s))
+                  records.append((h,s,q))
+              assert records
+              Path(label+'.tsv').write_bytes(data)
+              fixtures[label]=records
+          fixtures['empty']=[]
+          def wrap(s,w):
+              return b'\n'.join(s[k:k+w] for k in range(0,len(s),w)) if w else s
+          def record(h,s,q,w):
+              if not q:return b'>'+h+b'\n'+wrap(s,60 if w is None else w)+b'\n'
+              return b'@'+h+b'\n'+wrap(s,w)+b'\n+\n'+wrap(q,w)+b'\n'
+          output=Path('actual.out')
+          checked=0
+          for label,width in [('hairpin',None),('sirv',None),('illumina',None),('pcs',None),('pcs',60),('mixed',None),('mixed',60)]:
+              files=['pcs','empty','hairpin','illumina','sirv'] if label=='mixed' else [label]
+              rows=[r for f in files for r in fixtures[f]]
+              expected=b''.join(record(*r,width) for r in rows)
+              argv=['tab2fx','-j','4','-o',str(output)]+[f+'.tsv' for f in files]
+              if width is not None:argv+=['-w',str(width)]
+              print('INPUT',label,width,files,len(rows),len(expected))
+              alloc=[]
+              for v in versions:
+                  counts=[]
+                  for _ in range(3):
+                      output.unlink(missing_ok=True)
+                      r=sp.run(['./'+v+'-probe',*argv],capture_output=True,check=True,timeout=60)
+                      assert not r.stdout and output.read_bytes()==expected and r.stderr.split()[0]==b'BYTES',r.stderr
+                      counts.append(list(map(int,r.stderr.split()[1:])))
+                      checked+=1
+                  alloc.append(list(map(median,zip(*counts))))
+              print('ALLOC',label,width,alloc)
+              times=[[],[]]
+              for k in range(-2,12):
+                  for i in ([0,1] if k%2==0 else [1,0]):
+                      output.unlink(missing_ok=True)
+                      t=time.perf_counter_ns()
+                      r=sp.run(['./'+versions[i],*argv],capture_output=True,timeout=60)
+                      ms=(time.perf_counter_ns()-t)/1e6
+                      assert not r.returncode and not r.stderr and not r.stdout and output.read_bytes()==expected,(label,width,i,k)
+                      checked+=1
+                      if k>=0:times[i].append(ms)
+              diffs=[100*(1-b/a) for a,b in zip(*times)]
+              print('RAW',label,width,json.dumps(times))
+              print('RESULT',label,width,[round(median(x),3)for x in times],round(median(diffs),2),sum(d>0 for d in diffs))
+          assert checked==238
+          print('MATCH',checked,'outputs, including warmups and allocation probes')
+          PY
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
