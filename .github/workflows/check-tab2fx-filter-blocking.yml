@@ -1,0 +1,136 @@
+name: Time the SeqKit filtering pipeline with blocking child waits
+on:
+  push:
+    branches: ['verify/tab2fx-filter-blocking-005288f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/seqkit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 005288f221ad7dda7a14fbf8afe085e556fef955
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the diff and run the Go tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 005288f221ad7dda7a14fbf8afe085e556fef955
+          test "$(git rev-parse HEAD^)" = cbd93cdbf6dc4af28c58a0aeb566092b7b72e400
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'seqkit/cmd/tab2fx.go\nseqkit/cmd/tab2fx_test.go')"
+          go version
+          lscpu | grep -E 'Model name|Architecture'
+          test -z "$(gofmt -l seqkit/cmd/tab2fx{,_test}.go)"
+          git worktree add --detach ../parent HEAD^
+          (cd ../parent && go build -mod=readonly -o "$GITHUB_WORKSPACE/before" ./seqkit)
+          go build -mod=readonly -o after ./seqkit
+          go test -count=1 -mod=readonly ./...
+          git diff --exit-code HEAD -- seqkit go.mod go.sum
+      - name: Check the filter example and compare process CPU with wall time
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import gzip, json, os, resource, statistics, subprocess as sp, time, sys
+          os.environ['LC_ALL']='C'
+          output=Path('converted.txt')
+          os.environ.pop('SEQKIT_T',None)
+          def records(source):
+              raw=source.read_bytes()
+              if source.suffix=='.gz':
+                  raw=gzip.decompress(raw)
+              lines=raw.splitlines()
+              rows=[]
+              if lines[0].startswith(b'>'):
+                  for line in lines:
+                      if line.startswith(b'>'):
+                          rows.append([line[1:],b'',b''])
+                      else:
+                          rows[-1][1]+=line
+              else:
+                  assert len(lines)%4==0
+                  for i in range(0,len(lines),4):
+                      h,seq,plus,quality=lines[i:i+4]
+                      assert h.startswith(b'@') and plus.startswith(b'+') and len(seq)==len(quality)
+                      rows.append([h[1:],seq,quality])
+              return rows
+          def expected(data):
+              converted=[]
+              for h,s,q in data:
+                  if s.upper().count(b'N')>5:continue
+                  if q:converted.append(b'@'+h+b'\n'+s+b'\n+\n'+q+b'\n')
+                  else:converted.append(b'>'+h+b'\n'+b'\n'.join(s[j:j+60]for j in range(0,len(s),60))+b'\n')
+              return b''.join(converted),len(converted)
+          def cpu():
+              r=resource.getrusage(resource.RUSAGE_CHILDREN)
+              return r.ru_utime+r.ru_stime
+          def measure(program,source,mode):
+              baseline=cpu()
+              start=time.perf_counter_ns()
+              with output.open('wb')as dest:
+                  if mode=='pipe':
+                      with sp.Popen(['./before','fx2tab','-C','N',str(source)],stdout=sp.PIPE)as fx:
+                          with sp.Popen(['awk','-F',r'\t','$4 <= 5'],stdin=fx.stdout,stdout=sp.PIPE)as awk:
+                              fx.stdout.close()
+                              sp.run([program,'tab2fx'],stdin=awk.stdout,stdout=dest,check=True)
+                              tab=cpu()-baseline
+                              awk.stdout.close()
+                              assert awk.wait()==0
+                          assert fx.wait()==0
+                  else:
+                      sp.run([program,'tab2fx','selected.tsv'],stdout=dest,check=True)
+                      tab=cpu()-baseline
+              elapsed=(time.perf_counter_ns()-start)*1e-6
+              return [elapsed,tab*1000,(cpu()-baseline)*1000]
+          print('ENV',sys.version)
+          print('METHOD blocking process waits, no per-child polling deadlines; overall timeout at job level')
+          print('METHOD fixed parent fx2tab -C N, awk -Ftab $4 <= 5, before/after tab2fx > file; saved = tab2fx selected.tsv > file')
+          print('CPU usage delta via RUSAGE_CHILDREN; child tab2fx reaped first, then upstream tools')
+          mini=Path('example.fa')
+          mini.write_bytes(b'>s1\nactgnnnnnn\n>s2\nnnnnACTGN\n')
+          # The structure of this example follows the SeqKit maintainer response on #584.
+          for binary in ['./before','./after']:
+              measure(binary,mini,'pipe')
+              assert output.read_bytes()==b'>s2\nnnnnACTGN\n'
+          print('MATCH maintainer example')
+          synthetic=Path('threshold.fa')
+          with synthetic.open('wb')as f:
+              for i in range(40000):
+                  f.write(('>r%d\n'%i).encode()+b'ACGT'*28+(b'NnNnNn'if i%2 else b'NnNnNA')+b'\n')
+          for source in [Path('tests/hairpin.fa'),Path('tests/Illimina1.8.fq.gz'),Path('tests/pcs109_5k.fq'),synthetic]:
+              data=records(source)
+              want,n=expected(data)
+              if source==synthetic:assert n==20000
+              assert want and n
+              table=sp.check_output(['./before','fx2tab','-C','N',str(source)])
+              rows=table.splitlines()
+              assert len(rows)==len(data)
+              for raw,(h,s,q)in zip(rows,data):
+                  assert raw.split(b'\t')==[h,s,q,str(s.upper().count(b'N')).encode()]
+              selected=sp.check_output(['awk','-F',r'\t','$4 <= 5'],input=table)
+              assert len(selected.splitlines())==n
+              Path('selected.tsv').write_bytes(selected)
+              print('INPUT',source,len(data),n,len(selected),len(want))
+              for mode in ['pipe','saved']:
+                  times=[[],[]]
+                  for i in range(-2,16):
+                      for j in ([0,1]if i%2==0 else [1,0]):
+                          timing=measure(['./before','./after'][j],source,mode)
+                          assert output.read_bytes()==want,(source,mode,i,j)
+                          if i>=0:times[j].append(timing)
+                  print('RAW',source,mode,json.dumps(times))
+                  for k,label in enumerate(['elapsed_ms','tab_cpu_ms','total_cpu_ms']):
+                      a,b=[[v[k]for v in seq]for seq in times]
+                      ds=[100*(1-y/x) for x,y in zip(a,b)]
+                      print('RESULT',source,mode,label,round(statistics.median(a),3),round(statistics.median(b),3),round(statistics.median(ds),2),sum(d>0 for d in ds))
+          print('MATCH 288 conversions plus the two example runs, with exit codes for every process and exact byte checks')
+          PY
